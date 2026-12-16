@@ -1,7 +1,7 @@
 ---
 name: groupware
 description: Read, search, label, draft and send the user's email, and view or manage calendar events, invitations and availability, on Exchange (EWS) or IMAP/CalDAV. Use whenever the user asks to check, search, read, label, draft, send, reply to or forward email, or asks about their calendar, appointments, meetings, free time, or a colleague's availability or contact details. Requires the host-neutral `groupware` CLI to be installed and configured.
-compatibility: Node.js 18+ and the groupware CLI on PATH; uses the OS credential store.
+compatibility: Node.js 20+ and the groupware CLI on PATH; uses the OS credential store.
 ---
 
 # Groupware
