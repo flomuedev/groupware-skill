@@ -4,54 +4,7 @@ import { randomUUID } from "node:crypto";
 
 import type { AccountConfig } from "./config.ts";
 import { resolveAccount } from "./config.ts";
-
-export interface CalendarEvent {
-  uid: string;
-  summary?: string;
-  start: string; // ISO string
-  end: string; // ISO string
-  allDay: boolean;
-  /** True when this object represents a recurring series. Updating it changes every occurrence. */
-  isRecurring: boolean;
-  location?: string;
-  description?: string;
-  organizer?: string;
-  status?: string;
-  /** A transparent event does not block availability. */
-  transparent: boolean;
-  /** URL and etag of the underlying calendar object, needed to delete/update it. */
-  url: string;
-  etag?: string;
-}
-
-export interface NewEvent {
-  summary: string;
-  start: Date;
-  end: Date;
-  allDay?: boolean;
-  location?: string;
-  description?: string;
-}
-
-export interface EventUpdate extends Partial<NewEvent> {
-  url: string;
-  /** ETag returned by calendar-list/get; prevents overwriting a newer change. */
-  etag: string;
-  /** Required to update a recurring series rather than a single non-recurring event. */
-  allowSeriesUpdate?: boolean;
-}
-
-export interface CalendarInfo {
-  url: string;
-  displayName?: string;
-  description?: string;
-}
-
-function assertDateRange(start: Date, end: Date): void {
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-    throw new Error("Event end must be after its start, and both must be valid dates.");
-  }
-}
+import { UnsupportedError, assertDateRange, type Busy, type CalendarBackend, type CalendarEvent, type CalendarInfo, type EventScope, type EventUpdate, type InviteResponse, type NewEvent } from "./types.ts";
 
 function timezoneParts(date: Date, timezone: string): Record<string, number> {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(date);
@@ -120,7 +73,26 @@ export function trustedCalendarObjectUrl(value: string, calendarUrl: string): st
   return object.href;
 }
 
-export class CalendarClient {
+/** Reject options that only EWS implements rather than silently dropping them. */
+function rejectUnsupported(input: { recurrence?: unknown; labels?: unknown; reminderMinutes?: unknown }): void {
+  if (input.recurrence) throw new UnsupportedError("Creating recurring events");
+  if (input.labels) throw new UnsupportedError("Labelling events");
+  if (input.reminderMinutes !== undefined) throw new UnsupportedError("Setting reminders");
+}
+
+/** Without these properties Exchange (via DavMail) shows timed events as free. */
+function markBusy(event: ICAL.Component): void {
+  event.updatePropertyWithValue("transp", "OPAQUE");
+  event.updatePropertyWithValue("x-microsoft-cdo-busystatus", "BUSY");
+}
+
+/** The series or single event itself, rather than a changed occurrence stored next to it. */
+function masterEvent(calendar: ICAL.Component): ICAL.Component | undefined {
+  const events = calendar.getAllSubcomponents("vevent");
+  return events.find((event) => !event.hasProperty("recurrence-id")) ?? events[0];
+}
+
+export class CalendarClient implements CalendarBackend {
   private account: AccountConfig;
   private password: string;
   private client?: DAVClient;
@@ -161,14 +133,14 @@ export class CalendarClient {
   }
 
   async calendarInfos(): Promise<CalendarInfo[]> {
-    return (await this.listCalendars()).map((calendar) => ({ url: calendar.url, displayName: stringifyPropertyValue(calendar.displayName), description: calendar.description }));
+    return (await this.listCalendars()).map((calendar) => ({ id: calendar.url, displayName: stringifyPropertyValue(calendar.displayName), description: calendar.description }));
   }
 
-  private async selectCalendar(calendarUrl?: string): Promise<DAVCalendar> {
+  private async selectCalendar(calendarId?: string): Promise<DAVCalendar> {
     const calendars = await this.listCalendars();
     if (calendars.length === 0) throw new Error("No CalDAV calendars found for this account.");
-    if (calendarUrl) {
-      const selected = calendars.find((calendar) => calendar.url.replace(/\/$/, "") === calendarUrl.replace(/\/$/, ""));
+    if (calendarId) {
+      const selected = calendars.find((calendar) => calendar.url.replace(/\/$/, "") === calendarId.replace(/\/$/, ""));
       if (!selected) throw new Error("Calendar not found or not accessible to this account.");
       return selected;
     }
@@ -176,8 +148,8 @@ export class CalendarClient {
     return calendars.find((c) => c.url.replace(/\/$/, "") === resolved.caldavUrl.replace(/\/$/, "")) ?? calendars[0];
   }
 
-  async listEvents(start: Date, end: Date, calendarUrl?: string): Promise<CalendarEvent[]> {
-    const calendar = await this.selectCalendar(calendarUrl);
+  async listEvents(start: Date, end: Date, calendarId?: string): Promise<CalendarEvent[]> {
+    const calendar = await this.selectCalendar(calendarId);
     const cacheKey = `${calendar.url}:${start.getTime()}:${end.getTime()}`;
     const cached = this.eventsCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAt < CalendarClient.EVENT_CACHE_MS) return cached.events;
@@ -194,10 +166,10 @@ export class CalendarClient {
   }
 
   /** Search event fields after recurrence expansion, preserving the same date-range semantics as listEvents. */
-  async searchEvents(start: Date, end: Date, text: string, calendarUrl?: string): Promise<CalendarEvent[]> {
+  async searchEvents(start: Date, end: Date, text: string, calendarId?: string): Promise<CalendarEvent[]> {
     const needle = text.trim().toLowerCase();
     if (!needle) throw new Error("Search text is required.");
-    return (await this.listEvents(start, end, calendarUrl)).filter((event) =>
+    return (await this.listEvents(start, end, calendarId)).filter((event) =>
       [event.summary, event.location, event.description, event.organizer].some((value) => value?.toLowerCase().includes(needle)),
     );
   }
@@ -253,19 +225,19 @@ export class CalendarClient {
   private expandVevent(vevent: ICAL.Component, obj: DAVCalendarObject, rangeStart: Date, rangeEnd: Date): CalendarEvent[] {
     const event = new ICAL.Event(vevent);
     const toEvent = (uid: string, summary: string | undefined, start: Date, end: Date, allDay: boolean, status?: string): CalendarEvent => ({
+      id: obj.url,
+      etag: obj.etag,
       uid,
       summary: summary || undefined,
       start: start.toISOString(),
       end: end.toISOString(),
       allDay,
-      isRecurring: event.isRecurring(),
+      isRecurring: event.isRecurring() || event.isRecurrenceException(),
       location: event.location || undefined,
       description: event.description || undefined,
       organizer: stringifyPropertyValue(vevent.getFirstPropertyValue("organizer")),
       status: status ?? stringifyPropertyValue(vevent.getFirstPropertyValue("status")),
       transparent: stringifyPropertyValue(vevent.getFirstPropertyValue("transp")) === "TRANSPARENT",
-      url: obj.url,
-      etag: obj.etag,
     });
 
     if (!event.isRecurring()) {
@@ -283,6 +255,8 @@ export class CalendarClient {
       const next = iterator.next();
       if (!next) break;
       const details = event.getOccurrenceDetails(next);
+      // A changed occurrence has its own VEVENT, which is reported separately with its own details.
+      if (details.item.isRecurrenceException() && details.item.recurrenceId.compare(next) === 0) continue;
       const occStart = timeToDate(details.startDate, this.account.timezone);
       const occEnd = timeToDate(details.endDate, this.account.timezone);
       if (occStart > rangeEnd) break; // occurrences are chronological; nothing further can match
@@ -295,17 +269,19 @@ export class CalendarClient {
     return results;
   }
 
-  async createEvent(input: NewEvent, calendarUrl?: string): Promise<{ uid: string; url: string }> {
+  async createEvent(input: NewEvent, calendarId?: string): Promise<{ uid: string; id: string }> {
+    rejectUnsupported(input);
+    if (input.attendees?.length || input.optionalAttendees?.length) throw new Error("Use calendar-invite for events with attendees.");
     assertDateRange(input.start, input.end);
     const client = await this.getClient();
-    const calendar = await this.selectCalendar(calendarUrl);
+    const calendar = await this.selectCalendar(calendarId);
     const uid = `${randomUUID()}@groupware`;
     const url = await this.storeEvent(calendar, client, uid, this.eventIcs(input, uid));
-    return { uid, url };
+    return { uid, id: url };
   }
 
-  async getEvent(url: string, calendarUrl?: string): Promise<CalendarEvent> {
-    const calendar = await this.selectCalendar(calendarUrl);
+  async getEvent(url: string, options: { calendarId?: string; series?: boolean } = {}): Promise<CalendarEvent> {
+    const calendar = await this.selectCalendar(options.calendarId);
     const client = await this.getClient();
     const safeUrl = trustedCalendarObjectUrl(url, calendar.url);
     const objects = await client.fetchCalendarObjects({ calendar, objectUrls: [safeUrl], urlFilter: () => true });
@@ -316,21 +292,29 @@ export class CalendarClient {
     return event;
   }
 
+  /** One CalDAV object holds the whole series, so single occurrences cannot be changed here. */
+  private requireSeries(isRecurring: boolean, scope?: EventScope): void {
+    if (!isRecurring || scope === "series") return;
+    if (scope === "occurrence") throw new UnsupportedError("Changing a single occurrence");
+    throw new Error('This is a recurring series. Refusing to change every occurrence without scope "series".');
+  }
+
   /** Update the master event while preserving recurrence rules and attendees. */
-  async updateEvent(input: EventUpdate, calendarUrl?: string): Promise<void> {
-    const calendar = await this.selectCalendar(calendarUrl);
+  async updateEvent(input: EventUpdate, calendarId?: string): Promise<void> {
+    rejectUnsupported(input);
+    if (input.notifyAttendees) throw new UnsupportedError("Notifying attendees of a change");
+    const calendar = await this.selectCalendar(calendarId);
     const client = await this.getClient();
-    const safeUrl = trustedCalendarObjectUrl(input.url, calendar.url);
+    const safeUrl = trustedCalendarObjectUrl(input.id, calendar.url);
     const objects = await client.fetchCalendarObjects({ calendar, objectUrls: [safeUrl], urlFilter: () => true });
     const object = objects[0];
     if (!object?.data) throw new Error("Calendar event not found.");
     const component = new ICAL.Component(ICAL.parse(object.data));
-    const event = component.getFirstSubcomponent("vevent");
+    const event = masterEvent(component);
     if (!event) throw new Error("Calendar object has no VEVENT.");
     const existingEvent = new ICAL.Event(event);
-    if (existingEvent.isRecurring() && !input.allowSeriesUpdate) {
-      throw new Error("This is a recurring series. Refusing to change every occurrence without allowSeriesUpdate:true.");
-    }
+    this.requireSeries(existingEvent.isRecurring() || existingEvent.isRecurrenceException(), input.scope);
+    const wasAllDay = existingEvent.startDate.isDate;
     const existingStart = timeToDate(existingEvent.startDate, this.account.timezone);
     const existingEnd = timeToDate(existingEvent.endDate, this.account.timezone);
     if (input.start || input.end) assertDateRange(input.start ?? existingStart, input.end ?? existingEnd);
@@ -352,6 +336,7 @@ export class CalendarClient {
       if (allDay && endValue.compare(startValue) <= 0) endValue = nextDate(startValue);
       event.updatePropertyWithValue("dtstart", startValue);
       event.updatePropertyWithValue("dtend", endValue);
+      if (!allDay && wasAllDay) markBusy(event);
     } else {
       if (input.start) event.updatePropertyWithValue("dtstart", icalDate(input.start, allDay, this.account.timezone));
       if (input.end) event.updatePropertyWithValue("dtend", icalDate(input.end, allDay, this.account.timezone));
@@ -371,8 +356,10 @@ export class CalendarClient {
    * Create an organizer copy, then use DavMail's schedule-outbox extension
    * to submit a MIME meeting request through Exchange.
    */
-  async sendInvite(input: NewEvent & { attendees: string[] }): Promise<{ uid: string; url: string }> {
-    if (input.attendees.length === 0) throw new Error("At least one attendee is required.");
+  async sendInvite(input: NewEvent): Promise<{ uid: string; id: string }> {
+    rejectUnsupported(input);
+    if (input.optionalAttendees?.length) throw new UnsupportedError("Inviting optional attendees");
+    if (!input.attendees?.length) throw new Error("At least one attendee is required.");
     assertDateRange(input.start, input.end);
     const client = await this.getClient();
     const calendar = await this.selectCalendar();
@@ -385,15 +372,17 @@ export class CalendarClient {
     } catch (error) {
       // Do not leave an organizer event behind when its invitation was not sent.
       const created = await this.getEvent(url).catch(() => undefined);
-      if (created?.etag) await this.deleteEvent(url, created.etag).catch(() => undefined);
+      if (created?.etag) await this.deleteEvent({ id: url, etag: created.etag }).catch(() => undefined);
       throw error;
     }
-    return { uid, url };
+    return { uid, id: url };
   }
 
   /** Send an iTIP accept/decline/tentative reply through the CalDAV scheduling outbox. */
-  async respondToInvite(url: string, response: "accepted" | "declined" | "tentative", calendarUrl?: string): Promise<void> {
-    const calendar = await this.selectCalendar(calendarUrl);
+  async respondToInvite(input: { id: string; response: InviteResponse; scope?: EventScope; comment?: string }, calendarId?: string): Promise<void> {
+    const { id: url, response } = input;
+    if (input.comment) throw new UnsupportedError("A comment on an invitation response");
+    const calendar = await this.selectCalendar(calendarId);
     const client = await this.getClient();
     const safeUrl = trustedCalendarObjectUrl(url, calendar.url);
     const objects = await client.fetchCalendarObjects({ calendar, objectUrls: [safeUrl], urlFilter: () => true });
@@ -401,8 +390,9 @@ export class CalendarClient {
     if (!object?.data) throw new Error("Calendar event not found.");
 
     const originalCalendar = new ICAL.Component(ICAL.parse(object.data));
-    const original = originalCalendar.getFirstSubcomponent("vevent");
+    const original = masterEvent(originalCalendar);
     if (!original) throw new Error("Calendar object has no VEVENT.");
+    this.requireSeries(new ICAL.Event(original).isRecurring() || original.hasProperty("recurrence-id"), input.scope);
     const uid = stringifyPropertyValue(original.getFirstPropertyValue("uid"));
     const organizer = original.getFirstProperty("organizer");
     if (!uid || !organizer) throw new Error("This calendar event has no organizer and cannot be answered as an invitation.");
@@ -455,11 +445,7 @@ export class CalendarClient {
     vevent.updatePropertyWithValue("dtend", end);
     if (input.location) vevent.updatePropertyWithValue("location", input.location);
     if (input.description) vevent.updatePropertyWithValue("description", input.description);
-    if (!input.allDay) {
-      // Exchange (via DavMail) shows events without these as "free", so they would not block the time.
-      vevent.updatePropertyWithValue("transp", "OPAQUE");
-      vevent.updatePropertyWithValue("x-microsoft-cdo-busystatus", "BUSY");
-    }
+    if (!input.allDay) markBusy(vevent);
     if (attendees?.length) {
       vevent.updatePropertyWithValue("organizer", `mailto:${this.account.primaryEmail}`);
       for (const email of attendees) {
@@ -502,15 +488,22 @@ export class CalendarClient {
     return trustedSchedulingOutboxUrl(href, principalUrl, resolved.caldavUrl);
   }
 
-  async deleteEvent(url: string, etag: string, calendarUrl?: string): Promise<void> {
+  async deleteEvent(input: { id: string; etag: string; scope?: EventScope; notifyAttendees?: boolean }, calendarId?: string): Promise<void> {
+    if (input.notifyAttendees) throw new UnsupportedError("Notifying attendees of a cancellation");
+    const { id: url, etag } = input;
     if (!etag) throw new Error("An ETag from calendar-list/get is required to delete an event.");
-    const calendar = await this.selectCalendar(calendarUrl);
+    const calendar = await this.selectCalendar(calendarId);
     const safeUrl = trustedCalendarObjectUrl(url, calendar.url);
+    this.requireSeries((await this.getEvent(safeUrl, { calendarId })).isRecurring, input.scope);
     const client = await this.getClient();
     const response = await client.deleteCalendarObject({ calendarObject: { url: safeUrl, etag } as DAVCalendarObject });
     if (!response.ok && response.status !== 404) {
       throw new Error(`CalDAV server rejected event deletion: HTTP ${response.status}`);
     }
     this.invalidateEventCache();
+  }
+
+  async availability(): Promise<Array<{ email: string; busy: Busy[] }>> {
+    throw new UnsupportedError("Checking other people's availability");
   }
 }

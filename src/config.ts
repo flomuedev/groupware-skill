@@ -25,6 +25,14 @@ export interface AccountConfig {
   caldavUserTemplate: string;
 
   timezone: string;
+  /** Windows timezone name for EWS, when the built-in mapping does not know `timezone`. */
+  windowsTimezone?: string;
+
+  /** Protocol family to use. Missing means "imap" (IMAP, SMTP and CalDAV). */
+  backend?: "imap" | "ews";
+  ewsUrl?: string;
+  /** NTLM login as "DOMAIN\\{id}", or "{id}" without a domain. */
+  ewsUserTemplate?: string;
 
   /** Discovered/confirmed special-use folder names (server-side real names). */
   folders?: {
@@ -48,6 +56,9 @@ export const TU_DARMSTADT_DEFAULTS: Omit<AccountConfig, "loginId" | "primaryEmai
   caldavUrlTemplate: "https://mail.tu-darmstadt.de:1443/users/{email}/calendar",
   caldavUserTemplate: "{id}",
   timezone: "Europe/Berlin",
+  backend: "ews",
+  ewsUrl: "https://mail.tu-darmstadt.de/EWS/Exchange.asmx",
+  ewsUserTemplate: "ADS\\{id}",
 };
 
 export interface RootConfig {
@@ -115,4 +126,12 @@ export function resolveAccount(account: AccountConfig) {
     caldavUrl: fillTemplate(account.caldavUrlTemplate, { id: account.loginId, email }),
     fromAddress: email,
   };
+}
+
+export function resolveEws(account: AccountConfig): { url: string; domain: string; user: string } {
+  if (!account.ewsUrl || !account.ewsUserTemplate) throw new Error("This account has no EWS configuration (ewsUrl and ewsUserTemplate).");
+  if (new URL(account.ewsUrl).protocol !== "https:") throw new Error("ewsUrl must use HTTPS.");
+  const login = fillTemplate(account.ewsUserTemplate, { id: account.loginId });
+  const separator = login.indexOf("\\");
+  return { url: account.ewsUrl, domain: login.slice(0, Math.max(separator, 0)), user: login.slice(separator + 1) };
 }
