@@ -6,7 +6,9 @@ import test from "node:test";
 
 import { TU_DARMSTADT_DEFAULTS, type AccountConfig } from "../src/config.ts";
 import { EwsCalendarClient, recurrenceXml } from "../src/ews-calendar.ts";
-import { EwsMailClient, addCategory, queryString } from "../src/ews-mail.ts";
+import { addCategory, changeCategory, parseCategories, removeCategory } from "../src/ews-categories.ts";
+import { EwsMailClient, queryString } from "../src/ews-mail.ts";
+import { ruleXml } from "../src/ews-rules.ts";
 import { EwsClient, decodeEntities, esc, parseXml } from "../src/ews.ts";
 
 const account: AccountConfig = { ...TU_DARMSTADT_DEFAULTS, loginId: "ada", primaryEmail: "ada@example.test" };
@@ -14,12 +16,15 @@ const ok = (operation: string, content = "", attributes = 'ResponseClass="Succes
 
 /** Answers each operation from a handler and records the request bodies. */
 class FakeEws extends EwsClient {
+  /** Some operations return their result without a ResponseMessages wrapper. */
+  bare: Record<string, string> = {};
   requests: Array<{ operation: string; body: string; mutates: boolean }> = [];
   private handler: (operation: string, body: string) => string;
   constructor(handler: (operation: string, body: string) => string) { super(account, "secret"); this.handler = handler; }
   override async call(operation: string, body: string, options: { mutates?: boolean } = {}) {
     parseXml(body);
     this.requests.push({ operation, body, mutates: options.mutates ?? false });
+    if (this.bare[operation]) return parseXml(this.bare[operation]).r;
     return parseXml(`<r><m:ResponseMessages>${this.handler(operation, body)}</m:ResponseMessages></r>`).r;
   }
   last(operation: string): string { return this.requests.filter((request) => request.operation === operation).at(-1)?.body ?? ""; }
@@ -80,6 +85,113 @@ test("creating a label keeps the stored category list intact", async () => {
   await assert.rejects(mail.createLabel("a, b", 1), /without commas/);
   assert.equal(ews.requests.filter((request) => request.mutates).length, 1);
   assert.throws(() => addCategory("", "todo", 0), /no category list yet/);
+});
+
+const categoryList = `\uFEFF<?xml version="1.0"?><categories lastSavedTime="2024-01-01T00:00:00Z" xmlns="CategoryList.xsd"><category renameOnFirstUse="1" name="A &amp; B" color="0" guid="{a}" /><category name="Other > x" color="4" guid="{b}" /></categories>`;
+
+test("changing one category leaves the others as stored", () => {
+  const { name, xml } = changeCategory(categoryList, "a & b", { newName: "New & $1", color: 7 });
+  assert.equal(name, "A & B");
+  assert.ok(xml.includes(`<category name="New &amp; $1" color="7" guid="{a}" /><category name="Other > x" color="4" guid="{b}" />`));
+  assert.deepEqual(parseCategories(removeCategory(xml, "other > x")), [{ name: "New & $1", color: 7 }]);
+  assert.equal(changeCategory(categoryList, "A & B", { newName: "a & b" }).name, "A & B"); // changing only the case is allowed
+  assert.throws(() => changeCategory(categoryList, "A & B", { newName: "other > X" }), /already exists/);
+  assert.throws(() => removeCategory(categoryList, "missing"), /Label not found/);
+});
+
+const labelServer = (updateItem: () => string) => new FakeEws((operation) => {
+  if (operation === "GetUserConfiguration") return ok(operation, `<m:UserConfiguration><t:XmlData>${Buffer.from(categoryList).toString("base64")}</t:XmlData></m:UserConfiguration>`);
+  if (operation === "FindFolder") return ok(operation, `<m:RootFolder IncludesLastItemInRange="true"><t:Folders><t:Folder><t:FolderId Id="inbox"/><t:DisplayName>Inbox</t:DisplayName><t:TotalCount>2</t:TotalCount></t:Folder><t:Folder><t:FolderId Id="empty"/><t:DisplayName>Empty</t:DisplayName><t:TotalCount>0</t:TotalCount></t:Folder></t:Folders></m:RootFolder>`);
+  if (operation === "FindItem") return ok(operation, `<m:RootFolder IncludesLastItemInRange="true"><t:Items><t:Message><t:ItemId Id="1"/></t:Message></t:Items></m:RootFolder>`);
+  if (operation === "GetItem") return ok(operation, `<m:Items><t:Message><t:ItemId Id="1" ChangeKey="k1"/><t:Categories><t:String>Keep</t:String><t:String>a &amp; b</t:String></t:Categories></t:Message></m:Items>`);
+  return operation === "UpdateItem" ? updateItem() : folders(operation).length && operation === "GetFolder" ? folders(operation) : ok(operation);
+});
+
+test("renaming a label relabels messages first and the list last", async () => {
+  const ews = labelServer(() => ok("UpdateItem"));
+  const result = await new EwsMailClient(ews).updateLabel("A & B", { newName: "New" });
+  assert.deepEqual(result, { name: "New", color: 0, messagesChanged: 1 });
+  assert.match(ews.last("UpdateItem"), /<t:String>Keep<\/t:String><t:String>New<\/t:String>/);
+  assert.deepEqual(ews.requests.filter((request) => request.mutates).map((request) => request.operation), ["UpdateItem", "UpdateUserConfiguration"]);
+  assert.equal(ews.requests.filter((request) => request.operation === "FindItem").length, 1); // empty folders are skipped
+
+  const failing = labelServer(() => `<m:UpdateItemResponseMessage ResponseClass="Error"><m:MessageText>Busy.</m:MessageText><m:ResponseCode>ErrorServerBusy</m:ResponseCode></m:UpdateItemResponseMessage>`);
+  await assert.rejects(new EwsMailClient(failing).updateLabel("A & B", { newName: "New" }), /run the same command again/);
+  assert.equal(failing.last("UpdateUserConfiguration"), "");
+});
+
+const ruleList = (blob: boolean) => `<r ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:OutlookRuleBlobExists>${blob}</m:OutlookRuleBlobExists><m:InboxRules><t:Rule><t:RuleId>r1</t:RuleId><t:DisplayName>Old</t:DisplayName><t:Priority>3</t:Priority><t:IsEnabled>false</t:IsEnabled><t:Conditions><t:FromAddresses><t:Address><t:Name>Bob</t:Name><t:EmailAddress>bob@example.test</t:EmailAddress></t:Address></t:FromAddresses></t:Conditions><t:Actions><t:ForwardToRecipients><t:Address><t:EmailAddress>out@example.test</t:EmailAddress></t:Address></t:ForwardToRecipients><t:MoveToFolder><t:FolderId Id="sub"/></t:MoveToFolder></t:Actions></t:Rule></m:InboxRules></r>`;
+
+test("rules show every action, and Outlook's own rules are never discarded silently", async () => {
+  const ews = new FakeEws(folders);
+  ews.bare = { GetInboxRules: ruleList(true), UpdateInboxRules: `<r ResponseClass="Success"/>` };
+  const mail = new EwsMailClient(ews);
+  const { rules, outlookOnlyRules } = await mail.rules();
+  assert.equal(outlookOnlyRules, true);
+  assert.deepEqual(rules[0], { id: "r1", name: "Old", priority: 3, enabled: false, hasError: undefined, conditions: { FromAddresses: ["Bob <bob@example.test>"] }, exceptions: undefined, actions: { ForwardToRecipients: ["out@example.test"], MoveToFolder: "Posteingang/R&D" } });
+
+  const rule = { name: "New", from: ["Bob <bob@example.test>"], labels: ["todo"], moveTo: "Posteingang/R&D" };
+  await assert.rejects(mail.createRule(rule, false), /Nothing was changed/);
+  await assert.rejects(mail.deleteRule("r1", false), /Nothing was changed/);
+  assert.equal(ews.requests.filter((request) => request.mutates).length, 0);
+
+  await mail.createRule(rule, true);
+  const update = ews.last("UpdateInboxRules");
+  assert.match(update, /<m:RemoveOutlookRuleBlob>true<.*<t:Priority>4<.*<t:EmailAddress>bob@example.test<.*<t:AssignCategories><t:String>todo<\/t:String><\/t:AssignCategories><t:MoveToFolder><t:FolderId Id="sub"\/>/);
+
+  ews.bare.UpdateInboxRules = `<r ResponseClass="Error"><m:MessageText>Invalid.</m:MessageText><m:ResponseCode>ErrorInboxRulesValidationError</m:ResponseCode></r>`;
+  await assert.rejects(mail.deleteRule("r1", true), /Invalid.*ErrorInboxRulesValidationError/);
+});
+
+test("a rule needs a condition and an action", () => {
+  assert.throws(() => ruleXml({ name: "x", labels: ["todo"] }, 1), /at least one condition/);
+  assert.throws(() => ruleXml({ name: "x", from: ["b@example.test"], stopProcessing: true }, 1), /at least one action/);
+});
+
+test("switching automatic replies off keeps the stored texts", async () => {
+  const ews = new FakeEws(() => "");
+  const stored = esc("<div>Away &amp; offline<br>Bye</div>");
+  ews.bare = {
+    GetUserOofSettings: `<r><m:ResponseMessage ResponseClass="Success"/><t:OofSettings><t:OofState>Enabled</t:OofState><t:ExternalAudience>Known</t:ExternalAudience><t:InternalReply xml:lang="de"><t:Message>${stored}</t:Message></t:InternalReply><t:ExternalReply><t:Message/></t:ExternalReply></t:OofSettings></r>`,
+    SetUserOofSettings: `<r><m:ResponseMessage ResponseClass="Success"/></r>`,
+  };
+  const mail = new EwsMailClient(ews);
+  assert.deepEqual(await mail.autoReply(), { state: "enabled", start: undefined, end: undefined, externalAudience: "known", internalReply: "Away & offline\nBye", externalReply: undefined });
+  await assert.rejects(mail.setAutoReply({ state: "enabled" }), /needs the reply texts/);
+  await assert.rejects(mail.setAutoReply({ state: "enabled", internalReply: "a" }), /needs the reply texts/);
+  assert.equal(ews.last("SetUserOofSettings"), "");
+  await mail.setAutoReply({ state: "disabled" });
+  assert.ok(ews.last("SetUserOofSettings").includes(`<t:OofState>Disabled</t:OofState><t:ExternalAudience>Known</t:ExternalAudience><t:InternalReply xml:lang="de"><t:Message>${stored}</t:Message>`));
+  await mail.setAutoReply({ state: "scheduled", internalReply: "a <b>\nc", externalAudience: "none", start: new Date("2026-01-01T00:00:00Z"), end: new Date("2026-01-02T00:00:00Z") });
+  assert.ok(ews.last("SetUserOofSettings").includes(`<t:EndTime>2026-01-02T00:00:00.000Z</t:EndTime></t:Duration><t:InternalReply><t:Message>${esc("<div>a &lt;b&gt;<br>c</div>")}</t:Message>`));
+});
+
+test("a draft is only changed in the version that was read", async () => {
+  const server = (draft: boolean) => new FakeEws((operation, body) => operation === "GetItem"
+    ? ok(operation, `<m:Items><t:Message><t:ItemId Id="d" ChangeKey="k1"/><t:IsDraft>${draft}</t:IsDraft>${body.includes("item:Attachments") ? `<t:Attachments><t:FileAttachment><t:AttachmentId Id="att0"/><t:Name>a</t:Name></t:FileAttachment></t:Attachments>` : ""}</t:Message></m:Items>`)
+    : operation === "GetFolder" || operation === "FindFolder" ? folders(operation) : ok(operation));
+  const ews = server(true);
+  const mail = new EwsMailClient(ews);
+  await assert.rejects(mail.updateDraft({ id: "d", changeKey: "old", subject: "s" }), /changed since it was read/);
+  await assert.rejects(mail.updateDraft({ id: "d", changeKey: "k1", subject: "s", removeAttachments: [1] }), /Attachment 1 not found/);
+  await assert.rejects(mail.updateDraft({ id: "d", changeKey: "k1" }), /Nothing to change/);
+  await assert.rejects(new EwsMailClient(server(false)).updateDraft({ id: "d", changeKey: "k1", subject: "s" }), /not a draft/);
+  assert.equal(ews.requests.filter((request) => request.mutates).length, 0);
+
+  await mail.updateDraft({ id: "d", changeKey: "k1", subject: "New", to: ["b@example.test"], cc: [], removeAttachments: [0] });
+  const update = ews.last("UpdateItem");
+  assert.match(update, /ConflictResolution="NeverOverwrite"/);
+  assert.match(update, /<t:Subject>New<.*<t:EmailAddress>b@example.test<.*<t:DeleteItemField><t:FieldURI FieldURI="message:CcRecipients"\/>/);
+  assert.doesNotMatch(update, /item:Body|BccRecipients/);
+  assert.match(ews.last("DeleteAttachment"), /Id="att0"/);
+});
+
+test("a new folder is created below its parent", async () => {
+  const ews = new FakeEws((operation) => operation === "CreateFolder" ? ok(operation, `<m:Folders><t:Folder><t:FolderId Id="sub"/></t:Folder></m:Folders>`) : folders(operation));
+  const mail = new EwsMailClient(ews);
+  assert.deepEqual(await mail.createFolder("R&D", "inbox"), { path: "Posteingang/R&D" });
+  assert.match(ews.last("CreateFolder"), /<t:DistinguishedFolderId Id="inbox"\/>.*<t:DisplayName>R&amp;D</);
+  await assert.rejects(mail.createFolder("a/b"), /use parent/);
 });
 
 test("a partly failed change is reported", async () => {

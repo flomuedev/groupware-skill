@@ -1,6 +1,6 @@
 ---
 name: groupware
-description: Read, search, label, draft and send the user's email, and view or manage calendar events, invitations and availability, on Exchange (EWS) or IMAP/CalDAV. Use whenever the user asks to check, search, read, label, draft, send, reply to or forward email, or asks about their calendar, appointments, meetings, free time, or a colleague's availability or contact details. Requires the host-neutral `groupware` CLI to be installed and configured.
+description: Read, search, label, draft and send the user's email, manage labels, mail folders, inbox rules and automatic (out-of-office) replies, and view or manage calendar events, invitations and availability, on Exchange (EWS) or IMAP/CalDAV. Use whenever the user asks to check, search, read, label, draft, send, reply to or forward email, or asks about their calendar, appointments, meetings, free time, or a colleague's availability or contact details. Requires the host-neutral `groupware` CLI to be installed and configured.
 compatibility: Node.js 20+ and the groupware CLI on PATH; uses the OS credential store.
 ---
 
@@ -50,6 +50,9 @@ Pass one JSON object after the command or through standard input:
 ```bash
 groupware mail-folders
 groupware mail-labels                       # EWS: labels (Outlook categories) defined in the mailbox
+groupware mail-label-usage '{"name":"todo"}' # EWS: number of messages with a label, per folder
+groupware mail-rules                        # EWS: inbox rules
+groupware mail-autoreply                    # EWS: automatic replies (out of office)
 groupware mail-list '{"folder":"inbox","limit":20,"offset":0}'
 groupware mail-search '{"folder":"inbox","from":"Ada","since":"2026-01-01","before":"2026-02-01","limit":20}'
 groupware mail-search-threads '{"from":"ada@example.com","text":"project","limit":20}'
@@ -103,6 +106,14 @@ groupware mail-draft '{"to":["person@example.com"],"subject":"Subject","body":"T
 groupware mail-send-draft '{"id":"...","changeKey":"..."}'
 ```
 
+To change a saved draft (**EWS**), read it with `mail-read`, show the changes for approval, and pass its `changeKey`. Omitted fields stay as they are, and `to`, `cc` and `bcc` replace the whole list:
+
+```bash
+groupware mail-draft-update '{"id":"...","changeKey":"...","subject":"New subject","body":"New text","attachments":["C:/absolute/path/file.pdf"],"removeAttachments":[0]}'
+```
+
+`body` replaces the entire body as plain text, so formatting is lost; tell the user. For a reply or forward this includes the quoted original: keep it by including the text returned by `mail-read`. `attachments` adds files; `removeAttachments` takes indexes from `mail-attachments`.
+
 ### Change mail state or location
 
 Show the affected messages (sender, subject, date), and the action or destination. Moving can be destructive, especially when the destination is Trash.
@@ -119,9 +130,52 @@ To define a new label with a colour (**EWS**), show its name and colour for appr
 groupware mail-label-create '{"name":"todo","color":"red"}'
 ```
 
-Colours are `red`, `orange`, `peach`, `yellow`, `green`, `teal`, `olive`, `blue`, `purple`, `maroon`, `steel`, `gray` and `black`; all except `black` also have a `dark` variant such as `darkred`. Labels cannot be renamed, recoloured or deleted here; the user can do that in Outlook.
+To change or delete a label (**EWS**), first show how many messages carry it, using `mail-label-usage`:
+
+```bash
+groupware mail-label-update '{"name":"todo","newName":"To do","color":"blue"}'
+groupware mail-label-delete '{"name":"todo"}'
+```
+
+`newName` and `color` are each optional. Renaming also changes the label on every message that has it, in all mail folders; calendar events and inbox rules keep the old name, so mention this. If renaming stops partway, run the same command again. Deleting only removes the label and its colour from the list: messages keep the name without a colour until `unlabel` is used on them.
+
+Colours are `red`, `orange`, `peach`, `yellow`, `green`, `teal`, `olive`, `blue`, `purple`, `maroon`, `steel`, `gray` and `black`; all except `black` also have a `dark` variant such as `darkred`.
 
 Actions are `read`, `unread`, `flag`, `unflag`, `label` and `unlabel`. On EWS, labels are Outlook categories; prefer names from `mail-labels`, since other names have no colour. On IMAP, labels are single-word keywords and only work if the server allows them.
+
+### Create a mail folder
+
+```bash
+groupware mail-folder-create '{"name":"Project A","parent":"inbox"}'
+```
+
+`parent` is a logical folder or a path from `mail-folders`; without it, the folder is created at the top level.
+
+### Inbox rules (**EWS**)
+
+Rules run on the server for every new message until deleted, so a mistake can misfile mail unnoticed. Show the complete rule in plain words, including which messages it matches. It does not affect messages already received.
+
+```bash
+groupware mail-rule-create '{"name":"Ada to do","from":["ada@example.com"],"labels":["todo"]}'
+groupware mail-rule-create '{"name":"Newsletters","subjectContains":["newsletter","digest"],"moveTo":"Newsletters","markRead":true}'
+groupware mail-rule-delete '{"id":"..."}'
+```
+
+- Conditions: `from`, `sentTo` (addresses), `senderContains`, `subjectContains`, `subjectOrBodyContains` (texts) and `hasAttachments`. All given conditions must match; within one list, any entry is enough.
+- Actions: `labels`, `moveTo` and `markRead`. `stopProcessing` skips later rules. New rules run last. Forwarding and deleting are deliberately not offered; refer the user to Outlook.
+- `mail-rules` lists conditions and actions under their Exchange names. Point out any rule that forwards, redirects or deletes mail, also when it is switched off. Rules cannot be edited: show the old and new rule, then delete and create.
+- If `outlookOnlyRules` is true, changing any rule deletes rules that only Outlook knows, such as ones switched off there; they may be missing from the list. The command refuses unless `discardOutlookRules` is true. Explain this and only set it after the user explicitly agrees.
+
+### Automatic replies (**EWS**)
+
+Show the state, period in the account timezone, both complete texts, and who outside the organisation gets a reply.
+
+```bash
+groupware mail-autoreply-set '{"state":"scheduled","start":"2026-01-05","end":"2026-01-10","internalReply":"Text","externalReply":"Text","externalAudience":"known"}'
+groupware mail-autoreply-set '{"state":"disabled"}'
+```
+
+States are `scheduled`, `enabled` (until switched off) and `disabled`, which keeps the stored texts. A date-only `end` is exclusive: `2026-01-10` means the last day away is 9 January. Texts are always required when switching on, because stored ones are often from a past absence. `externalAudience` is `all`, `known` (only the user's contacts) or `none`; without `externalReply` it is `none`.
 
 ### Create, update, or delete calendar events
 
