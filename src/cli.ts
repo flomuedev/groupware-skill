@@ -8,7 +8,7 @@ import { TU_DARMSTADT_DEFAULTS, getDefaultAccount, upsertAccount, type AccountCo
 import { getPassword, setPassword } from "./secrets.ts";
 import { createBackends } from "./backends.ts";
 import { calendarDate, freeTime } from "./free-time.ts";
-import { parseAddress, suggestedRecipients, type CalendarBackend, type EventScope, type InviteResponse, type MailBackend, type MailQuery, type MarkAction, type NewEvent, type Recurrence, type SendOptions } from "./types.ts";
+import { LABEL_COLORS, parseAddress, suggestedRecipients, type CalendarBackend, type EventScope, type InviteResponse, type MailBackend, type MailQuery, type MarkAction, type NewEvent, type Recurrence, type SendOptions } from "./types.ts";
 
 type Input = Record<string, unknown>;
 type InputSource = "arguments" | "stdin" | "none";
@@ -298,6 +298,14 @@ const calendarId = (values: Input) => optional(values.calendarId, "calendarId");
 const COMMANDS: Record<string, Command> = {
   "mail-folders": { keys: [], run: (_, { mail }) => mail.listFolders() },
   "mail-labels": { keys: [], run: (_, { mail }) => mail.labels() },
+  "mail-label-create": {
+    keys: ["name", "color"],
+    run: (v, { mail }) => {
+      const color = LABEL_COLORS.indexOf(string(v.color, "color"));
+      if (color < 0) throw new Error(`color must be one of: ${LABEL_COLORS.join(", ")}.`);
+      return mail.createLabel(string(v.name, "name"), color);
+    },
+  },
   "mail-list": { keys: ["folder", "limit", "offset"], run: (v, { mail }) => mail.listMessages(folder(v), limit(v), offset(v)) },
   "mail-search": { keys: ["folder", "offset", ...QUERY_KEYS], run: (v, { mail }) => mail.search(folder(v), mailQuery(v), limit(v), offset(v)) },
   "mail-search-threads": { keys: QUERY_KEYS, run: (v, { mail }) => mail.searchThreads(mailQuery(v), limit(v)) },

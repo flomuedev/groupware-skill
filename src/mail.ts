@@ -242,6 +242,8 @@ export class MailClient implements MailBackend {
 
   async labels(): Promise<Label[]> { throw new UnsupportedError("Listing defined labels"); }
 
+  async createLabel(): Promise<Label> { throw new UnsupportedError("Creating labels with a colour"); }
+
   async mark(ids: string[], action: MarkAction, label?: string): Promise<void> {
     const keyword = action === "label" || action === "unlabel";
     if (keyword && (!label || !/^[^\s(){%*"\\\]\x00-\x1f\x7f-\uffff]+$/.test(label))) throw new Error("IMAP labels must be one ASCII word without spaces or quotes.");

@@ -60,6 +60,8 @@ export interface SendResult { sent: true; messageId?: string; savedTo?: string; 
 export interface AttachmentInfo { index: number; filename?: string; contentType?: string; size: number }
 export interface AttachmentContent extends AttachmentInfo { contentBase64?: string; contentOmitted?: boolean }
 export interface Label { name: string; color?: number }
+/** Outlook category colours; the position is the number Exchange stores. */
+export const LABEL_COLORS = ["red", "orange", "peach", "yellow", "green", "teal", "olive", "blue", "purple", "maroon", "steel", "darksteel", "gray", "darkgray", "black", "darkred", "darkorange", "darkpeach", "darkyellow", "darkgreen", "darkteal", "darkolive", "darkblue", "darkpurple", "darkmaroon"];
 export interface Contact { name?: string; email?: string; department?: string; title?: string; phone?: string }
 export type MarkAction = "read" | "unread" | "flag" | "unflag" | "label" | "unlabel";
 
@@ -73,6 +75,8 @@ export interface MailBackend {
   listAttachments(id: string): Promise<AttachmentInfo[]>;
   downloadAttachment(id: string, index: number, maxBytes: number): Promise<AttachmentContent>;
   labels(): Promise<Label[]>;
+  /** Define a label with a colour, given as an index into LABEL_COLORS. */
+  createLabel(name: string, color: number): Promise<Label>;
   mark(ids: string[], action: MarkAction, label?: string): Promise<void>;
   /** Moving changes message ids; new ones are returned when the server reports them. */
   move(ids: string[], destination: string): Promise<{ ids?: string[] }>;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 import { EwsClient, esc, fields, isoDate, isTrue, itemId, list, parseXml, responseMessages, text, type Xml } from "./ews.ts";
@@ -58,6 +59,24 @@ export function queryString(query: MailQuery): string {
 }
 
 interface FolderEntry extends FolderInfo { id: string }
+
+function parseCategories(xml: string): Label[] {
+  return list(parseXml(xml.replace(/^\uFEFF/, "")).categories?.category).map((category) => ({ name: text(category["@name"]) ?? "", color: Number(category["@color"]) }));
+}
+
+/** Insert one category as text, so everything Outlook stored for the others stays unchanged. */
+export function addCategory(xml: string, name: string, color: number): string {
+  // Outlook uses commas and semicolons to separate category names.
+  if (!name.trim() || name !== name.trim() || name.length > 255 || /[,;\u0000-\u001f]/.test(name)) throw new Error("A label name must have 1 to 255 characters, without commas, semicolons, line breaks, or surrounding spaces.");
+  const end = xml.lastIndexOf("</categories>");
+  if (end < 0) throw new Error("This mailbox has no category list yet. Create one category in Outlook first.");
+  const existing = parseCategories(xml).find((label) => label.name.toLowerCase() === name.toLowerCase());
+  if (existing) throw new Error(`The label "${existing.name}" already exists.`);
+  const now = new Date().toISOString();
+  const used = ["Notes", "Journal", "Contacts", "Tasks", "Calendar", "Mail", ""].map((kind) => `lastTimeUsed${kind}="${now}"`).join(" ");
+  const category = `<category name="${esc(name)}" color="${color}" keyboardShortcut="0" ${used} guid="{${randomUUID()}}" />`;
+  return (xml.slice(0, end) + category + xml.slice(end)).replace(/(<categories\b[^>]*\blastSavedTime=")[^"]*/, `$1${now}`);
+}
 
 export class EwsMailClient implements MailBackend {
   private ews: EwsClient;
@@ -210,12 +229,18 @@ export class EwsMailClient implements MailBackend {
     return size > maxBytes ? { ...info, size, contentOmitted: true } : { ...info, size, contentBase64: content };
   }
 
-  async labels(): Promise<Label[]> {
+  async labels(): Promise<Label[]> { return parseCategories(await this.categoryList()); }
+
+  async createLabel(name: string, color: number): Promise<Label> {
+    const updated = addCategory(await this.categoryList(), name, color);
+    responseMessages(await this.ews.call("UpdateUserConfiguration", `<m:UpdateUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="CategoryList"><t:DistinguishedFolderId Id="calendar"/></t:UserConfigurationName><t:XmlData>${Buffer.from(updated, "utf8").toString("base64")}</t:XmlData></m:UserConfiguration></m:UpdateUserConfiguration>`, { mutates: true }));
+    return { name, color };
+  }
+
+  /** The mailbox's category list as Outlook stores it, or "" if it is empty. */
+  private async categoryList(): Promise<string> {
     const [message] = responseMessages(await this.ews.call("GetUserConfiguration", `<m:GetUserConfiguration><m:UserConfigurationName Name="CategoryList"><t:DistinguishedFolderId Id="calendar"/></m:UserConfigurationName><m:UserConfigurationProperties>XmlData</m:UserConfigurationProperties></m:GetUserConfiguration>`));
-    const data = text(message.UserConfiguration?.XmlData);
-    if (!data) return [];
-    const categories = parseXml(Buffer.from(data, "base64").toString("utf8").replace(/^\uFEFF/, "")).categories;
-    return list(categories?.category).map((category) => ({ name: text(category["@name"]) ?? "", color: Number(category["@color"]) }));
+    return Buffer.from(text(message.UserConfiguration?.XmlData) ?? "", "base64").toString("utf8");
   }
 
   async mark(ids: string[], action: MarkAction, label?: string): Promise<void> {
