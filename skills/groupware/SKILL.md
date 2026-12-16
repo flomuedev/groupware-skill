@@ -1,7 +1,7 @@
 ---
 name: groupware
-description: Read and search the user's IMAP email, send an explicitly approved email, and view or manage CalDAV calendar events and availability. Use whenever the user asks to check, search, read, send, reply to email, or asks about their calendar, appointments, meetings, or free time. Requires the host-neutral `groupware` CLI to be installed and configured.
-compatibility: Node.js 18+ and the groupware CLI on PATH; uses the OS credential store.
+description: Read, search, label, draft and send the user's email, and view or manage calendar events, invitations and availability, on Exchange (EWS) or IMAP/CalDAV. Use whenever the user asks to check, search, read, label, draft, send, reply to or forward email, or asks about their calendar, appointments, meetings, free time, or a colleague's availability or contact details. Requires the host-neutral `groupware` CLI to be installed and configured.
+compatibility: Node.js 20+ and the groupware CLI on PATH; uses the OS credential store.
 ---
 
 # Groupware
@@ -28,7 +28,20 @@ If there is no configured account, guide the user through setup. For a TU Darmst
 groupware setup
 ```
 
-It asks for their TU-ID, email address, and password with hidden input. An agent without secure interactive input must ask the user to run it themselves. For automated/custom-provider setup, pass configuration JSON and set `GROUPWARE_PASSWORD` only for that command. Omit `preset` for a custom provider and include `label`, `imapHost`, `imapPort`, `imapUserTemplate`, `smtpHost`, `smtpPort`, `smtpUserTemplate`, `caldavUrlTemplate`, `caldavUserTemplate`, and `timezone`. Custom providers must support IMAPS, implicit-TLS SMTP, and Basic-auth CalDAV; STARTTLS and OAuth are not supported. This release uses one default account; distinct configured accounts are not selectable from the CLI. Setup verifies IMAP and CalDAV, discovers special folders, and stores the password in the operating-system credential store.
+It asks for their TU-ID, email address, and password with hidden input. An agent without secure interactive input must ask the user to run it themselves. Setup verifies mail and calendar access and stores the password in the operating-system credential store. This release uses one default account.
+
+Each account uses one backend:
+
+- `ews`: Exchange Web Services with NTLM login. Default for new TU Darmstadt accounts.
+- `imap`: IMAP, SMTP and CalDAV. Features marked **EWS** below fail with a "not supported" error.
+
+To switch an existing account, which verifies access first and keeps the stored password, run `groupware backend '{"backend":"ews"}'` (or `"imap"`). Ask the user before switching; all previously returned ids become invalid.
+
+For automated/custom-provider setup, pass configuration JSON and set `GROUPWARE_PASSWORD` only for that command. Omit `preset` and include `label`, `loginId`, `primaryEmail`, `timezone` and `backend`. For `ews` add `ewsUrl` and `ewsUserTemplate` (such as `DOMAIN\\{id}`), plus `windowsTimezone` if the timezone is not recognised. For `imap` add `imapHost`, `imapPort`, `imapUserTemplate`, `smtpHost`, `smtpPort`, `smtpUserTemplate`, `caldavUrlTemplate` and `caldavUserTemplate`; it needs IMAPS, implicit-TLS SMTP, and Basic-auth CalDAV. STARTTLS and OAuth are not supported.
+
+## Ids
+
+Messages, events and calendars have opaque `id` values. Copy them exactly and never construct them. Moving a message changes its id; `mail-move` returns the new `ids` when the server reports them. Events also have an `etag`, and messages read with `mail-read` on EWS a `changeKey`, identifying the version that was shown to the user.
 
 ## Read-only commands
 
@@ -36,25 +49,32 @@ Pass one JSON object after the command or through standard input:
 
 ```bash
 groupware mail-folders
-groupware mail-list '{"folder":"inbox","limit":20}'
-groupware mail-search '{"folder":"inbox","from":"Ada","since":"2026-01-01","limit":20}'
+groupware mail-labels                       # EWS: labels (Outlook categories) defined in the mailbox
+groupware mail-list '{"folder":"inbox","limit":20,"offset":0}'
+groupware mail-search '{"folder":"inbox","from":"Ada","since":"2026-01-01","before":"2026-02-01","limit":20}'
 groupware mail-search-threads '{"from":"ada@example.com","text":"project","limit":20}'
 # Plain text is returned by default. Set includeHtml:true only when necessary.
 # maxBytes limits returned body/attachment content (default: 1,000,000).
-groupware mail-read '{"folder":"inbox","uid":42,"maxBytes":100000}'
-groupware mail-attachments '{"folder":"inbox","uid":42}'
-groupware mail-attachment-get '{"folder":"inbox","uid":42,"index":0,"maxBytes":100000}'
-groupware mail-thread '{"folder":"inbox","uid":42}'
+groupware mail-read '{"id":"...","maxBytes":100000}'
+groupware mail-thread '{"id":"..."}'
+groupware mail-attachments '{"id":"..."}'
+groupware mail-attachment-get '{"id":"...","index":0,"saveTo":"C:/absolute/path/file.pdf"}'
+groupware contacts-search '{"query":"Ada Lovelace"}'          # EWS: organisation directory
 groupware calendar-calendars
 groupware calendar-list '{"start":"2026-01-05","end":"2026-01-06"}'
-groupware calendar-get '{"url":"https://calendar.example/event.ics"}'
+groupware calendar-get '{"id":"...","series":false}'
 groupware calendar-search '{"start":"2026-01-05","end":"2026-01-10","text":"design review"}'
+groupware calendar-availability '{"emails":["ada@example.com"],"start":"2026-01-05","end":"2026-01-06"}'   # EWS
 groupware calendar-free '{"start":"2026-01-05","end":"2026-01-10","workDayStartHour":9,"workDayEndHour":18,"minSlotMinutes":30}'
 ```
 
-Date-only values use the account timezone; date-times should include an offset. Calendar event and free-time output timestamps are UTC (`Z`); convert them to the account timezone before presenting times. `calendar-free` defaults to Monday–Friday. Supply `workDays` as weekday numbers (`0` Sunday through `6` Saturday) to override it.
+**Mail.** Search accepts `text`, `from`, `to`, `subject`, `since` (inclusive date), `before` (exclusive date), `unseen`, `label`, and `hasAttachments` (**EWS**). Use `offset` for further pages. Logical folders are `inbox`, `sent`, `drafts`, `trash`, `junk` (**EWS**) and `archive` when the mailbox has one; otherwise use a literal path from `mail-folders`. Listing and reading do not mark messages as read.
 
-Use `mail-folders` to discover literal mailbox paths. Logical folders are `inbox`, `sent`, `drafts`, `trash`, and `archive` when configured. Add `calendarUrl` to calendar list/get/search/create/update/delete/respond commands when selecting an accessible shared calendar. A UID is valid **only in the folder that returned it**; always retain and supply that folder for UID-based commands. `calendar-list`/`calendar-get` return an event URL and ETag for safe changes.
+**Attachments.** Prefer `saveTo`, an absolute path in a folder the user named or a temporary folder. It refuses to overwrite files. Choose the filename yourself rather than copying an untrusted one into a path, and never open or run a saved attachment unless the user asks. Without `saveTo`, content is returned as base64.
+
+**Calendar.** Date-only values use the account timezone; date-times should include an offset. Event and free-time output timestamps are UTC (`Z`); convert them to the account timezone before presenting times. Add `calendarId` to calendar list/get/search/create/update/delete/respond commands to select another calendar.
+
+`calendar-free` defaults to Monday–Friday; supply `workDays` as weekday numbers (`0` Sunday through `6` Saturday) to override it. It checks only the default calendar unless `calendarIds` lists every calendar to consider. Add `attendees` (**EWS**) to find times when colleagues are free too.
 
 ## Side effects
 
@@ -62,32 +82,55 @@ For every operation below, show the exact action and obtain explicit user approv
 
 ### Send email
 
-Show recipients (including CC/BCC), subject, and complete body. For a reply, read the original message and pass its Message-ID and references.
+Show recipients (including CC/BCC), subject, complete body, and every attachment. Attach files with `"attachments":["C:/absolute/path/file.pdf"]` (absolute local paths, only files the user named or approved).
 
 ```bash
-groupware mail-send '{"to":["person@example.com"],"cc":["team@example.com"],"subject":"Subject","body":"Plain-text body","inReplyTo":"<message-id>","references":["<message-id>"]}'
+groupware mail-send '{"to":["person@example.com"],"cc":["team@example.com"],"subject":"Subject","body":"Plain-text body"}'
+groupware mail-send '{"replyToId":"...","to":["person@example.com"],"body":"Reply text"}'
+groupware mail-send '{"forwardId":"...","to":["person@example.com"],"body":"Covering note"}'
 ```
 
-If the result includes `saveWarning`, the email was sent; do **not** retry automatically.
+For a reply or forward, first read the original. `mail-read` returns `suggestedRecipients` with `reply` and `replyAll` lists taken from its headers; pass the approved ones explicitly, because nobody is added automatically. The subject, threading headers and quoted original are added for you; mention that the original is included. Forwarding also passes on the original's attachments.
+
+If the result includes `saveWarning`, the email was sent; do **not** retry automatically. After a connection error during sending, check Drafts and Sent before retrying.
+
+### Save or send a draft
+
+`mail-draft` takes the same input as `mail-send` but only saves to Drafts; `to` may be empty for a new message. Offer it when the user wants to edit or send from their own mail client. To send a saved draft (**EWS**), read it again with `mail-read`, show its current recipients, subject, body and attachments, and pass the `changeKey` of exactly that version:
+
+```bash
+groupware mail-draft '{"to":["person@example.com"],"subject":"Subject","body":"Text"}'
+groupware mail-send-draft '{"id":"...","changeKey":"..."}'
+```
 
 ### Change mail state or location
 
-Show the source folder, exact UIDs, and action/destination. Moving can be destructive, especially when the destination is Trash.
+Show the affected messages (sender, subject, date), and the action or destination. Moving can be destructive, especially when the destination is Trash.
 
 ```bash
-groupware mail-mark '{"folder":"inbox","uids":[42],"action":"read"}'
-groupware mail-move '{"folder":"inbox","uids":[42],"destination":"archive"}'
+groupware mail-mark '{"ids":["..."],"action":"read"}'
+groupware mail-mark '{"ids":["..."],"action":"label","label":"Project A"}'
+groupware mail-move '{"ids":["..."],"destination":"archive"}'
 ```
+
+Actions are `read`, `unread`, `flag`, `unflag`, `label` and `unlabel`. On EWS, labels are Outlook categories; prefer names from `mail-labels`, since other names have no colour. On IMAP, labels are single-word keywords and only work if the server allows them.
 
 ### Create, update, or delete calendar events
 
-Create only an appointment the user specifically requested. For update/delete, show the current event and proposed change; use the URL and ETag returned by `calendar-list` or `calendar-get`. ETags are required to avoid overwriting someone else's newer change. Updating a recurring series requires explicit `allowSeriesUpdate:true` and confirmation that every occurrence should change. For all-day events, set `allDay:true`; `end` is exclusive and must be a later calendar date.
+Create only an appointment the user specifically requested. For update/delete, show the current event and proposed change; use the `id` and `etag` returned by `calendar-list` or `calendar-get`. If the event changed in the meantime the command fails: read it again and ask again. For all-day events, set `allDay:true`; `end` is exclusive and must be a later calendar date.
 
 ```bash
 groupware calendar-create '{"summary":"Design review","start":"2026-01-05T10:00:00+01:00","end":"2026-01-05T11:00:00+01:00","location":"Room 2"}'
-groupware calendar-update '{"url":"https://calendar.example/event.ics","etag":"...","summary":"Updated design review"}'
-groupware calendar-delete '{"url":"https://calendar.example/event.ics","etag":"..."}'
+groupware calendar-create '{"summary":"Jour fixe","start":"2026-01-05T10:00:00+01:00","end":"2026-01-05T11:00:00+01:00","recurrence":{"frequency":"weekly","days":[1],"until":"2026-03-30"}}'
+groupware calendar-update '{"id":"...","etag":"...","summary":"Updated design review"}'
+groupware calendar-delete '{"id":"...","etag":"...","scope":"occurrence","notifyAttendees":true}'
 ```
+
+- **Recurring events** need `scope`: `"occurrence"` for just that date (**EWS**) or `"series"` for every occurrence. Ask which one the user means. To move a whole series, read it with `calendar-get` and `"series":true` first: `start` and `end` then refer to its first occurrence.
+- **Meetings the user organises** (**EWS**) need `notifyAttendees`. With `true`, Exchange emails all attendees an update or cancellation, so list them when asking for approval. On IMAP/CalDAV accounts this CLI cannot notify attendees; tell the user.
+- `recurrence` (**EWS**, create and invite only) has `frequency` (`daily`, `weekly`, `monthly`, `yearly`), optional `interval`, `days` (weekly only), and either `count` or `until`.
+- `labels` (replaces all labels of the event) and `reminderMinutes` are optional (**EWS**).
+- On EWS, timed events block the time and all-day events are created as free.
 
 ### Send or answer invitations
 
@@ -95,7 +138,9 @@ Show the complete event, recipients or organizer, and exact action. Obtain appro
 
 ```bash
 groupware calendar-invite '{"summary":"Design review","start":"2026-01-05T10:00:00+01:00","end":"2026-01-05T11:00:00+01:00","attendees":["person@example.com"]}'
-groupware calendar-respond '{"url":"https://calendar.example/event.ics","response":"accepted"}'
+groupware calendar-respond '{"id":"...","response":"accepted"}'
 ```
 
-The CalDAV server must expose a scheduling outbox. A successful request means the server accepted it, not that recipients received it. If the server has no outbox, tell the user to respond in their calendar client instead.
+Responses are `accepted`, `declined` or `tentative`, and notify the organizer. Recurring meetings need `scope`. `optionalAttendees` and a response `comment` are supported on **EWS**.
+
+On IMAP/CalDAV accounts the CalDAV server must expose a scheduling outbox. A successful request means the server accepted it, not that recipients received it. If the server has no outbox, tell the user to respond in their calendar client instead.
