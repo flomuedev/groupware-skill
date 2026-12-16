@@ -62,7 +62,7 @@ For every operation below, show the exact action and obtain explicit user approv
 
 ### Send email
 
-Show recipients (including CC/BCC), subject, and complete body. For a reply, read the original message and pass its Message-ID and references.
+Show recipients (including CC/BCC), subject, complete body, and every attachment. Attach files with `"attachments":["C:/absolute/path/file.pdf"]` (absolute local paths, only files the user named or approved). For a reply, read the original message and pass its Message-ID and references.
 
 ```bash
 groupware mail-send '{"to":["person@example.com"],"cc":["team@example.com"],"subject":"Subject","body":"Plain-text body","inReplyTo":"<message-id>","references":["<message-id>"]}'

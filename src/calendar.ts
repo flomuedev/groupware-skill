@@ -455,6 +455,11 @@ export class CalendarClient {
     vevent.updatePropertyWithValue("dtend", end);
     if (input.location) vevent.updatePropertyWithValue("location", input.location);
     if (input.description) vevent.updatePropertyWithValue("description", input.description);
+    if (!input.allDay) {
+      // Exchange (via DavMail) shows events without these as "free", so they would not block the time.
+      vevent.updatePropertyWithValue("transp", "OPAQUE");
+      vevent.updatePropertyWithValue("x-microsoft-cdo-busystatus", "BUSY");
+    }
     if (attendees?.length) {
       vevent.updatePropertyWithValue("organizer", `mailto:${this.account.primaryEmail}`);
       for (const email of attendees) {

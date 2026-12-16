@@ -43,6 +43,7 @@ export interface ThreadSummary {
 }
 
 export interface SendOptions {
+  attachments?: { filename: string; path: string }[];
   to: string[];
   cc?: string[];
   bcc?: string[];
@@ -339,6 +340,7 @@ export class MailClient {
     const composer = new MailComposer({
       from: resolved.fromAddress, to: opts.to, cc: opts.cc, bcc: opts.bcc, subject: opts.subject,
       text: opts.text, html: opts.html, inReplyTo: opts.inReplyTo, references: opts.references,
+      attachments: opts.attachments,
     });
     return new Promise((resolve, reject) => composer.compile().build((err: Error | null, message: Buffer) => err ? reject(err) : resolve(message)));
   }

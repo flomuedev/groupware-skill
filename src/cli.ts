@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { statSync } from "node:fs";
+import { basename, isAbsolute } from "node:path";
 import { stdin as input } from "node:process";
 
 import { TU_DARMSTADT_DEFAULTS, getDefaultAccount, upsertAccount, type AccountConfig } from "./config.ts";
@@ -68,6 +70,14 @@ function strings(value: unknown, name: string): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw new Error(`${name} must be an array of strings.`);
   return value;
+}
+
+function attachments(value: unknown): { filename: string; path: string }[] | undefined {
+  return strings(value, "attachments")?.map((path) => {
+    if (!isAbsolute(path)) throw new Error(`Attachment path must be absolute: ${path}`);
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`Attachment is not a file: ${path}`);
+    return { filename: basename(path), path };
+  });
 }
 
 function integers(value: unknown, name: string): number[] | undefined {
@@ -248,7 +258,7 @@ async function run(command: string, values: Input, source: InputSource): Promise
     case "mail-send": {
       const to = strings(values.to, "to");
       if (!to?.length) throw new Error("to must contain at least one recipient.");
-      return mail.send({ to, cc: strings(values.cc, "cc"), bcc: strings(values.bcc, "bcc"), subject: string(values.subject, "subject"), text: string(values.body, "body"), inReplyTo: typeof values.inReplyTo === "string" ? values.inReplyTo : undefined, references: strings(values.references, "references"), saveToFolder: "sent" });
+      return mail.send({ to, cc: strings(values.cc, "cc"), bcc: strings(values.bcc, "bcc"), subject: string(values.subject, "subject"), text: string(values.body, "body"), inReplyTo: typeof values.inReplyTo === "string" ? values.inReplyTo : undefined, references: strings(values.references, "references"), attachments: attachments(values.attachments), saveToFolder: "sent" });
     }
     case "calendar-calendars": return calendar.calendarInfos();
     case "calendar-list": return calendar.listEvents(calendarDate(string(values.start, "start"), account.timezone), calendarDate(string(values.end, "end"), account.timezone), typeof values.calendarUrl === "string" ? values.calendarUrl : undefined);
