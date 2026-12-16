@@ -8,7 +8,7 @@ import { TU_DARMSTADT_DEFAULTS, getDefaultAccount, upsertAccount, type AccountCo
 import { getPassword, setPassword } from "./secrets.ts";
 import { createBackends } from "./backends.ts";
 import { calendarDate, freeTime } from "./free-time.ts";
-import { LABEL_COLORS, parseAddress, suggestedRecipients, type CalendarBackend, type EventScope, type InviteResponse, type MailBackend, type MailQuery, type MarkAction, type NewEvent, type Recurrence, type SendOptions } from "./types.ts";
+import { LABEL_COLORS, parseAddress, suggestedRecipients, type AutoReplyUpdate, type CalendarBackend, type EventScope, type InviteResponse, type MailBackend, type MailQuery, type MarkAction, type NewEvent, type Recurrence, type SendOptions } from "./types.ts";
 
 type Input = Record<string, unknown>;
 type InputSource = "arguments" | "stdin" | "none";
@@ -289,6 +289,39 @@ function newEvent(values: Input, account: AccountConfig): NewEvent {
   };
 }
 
+function labelColor(value: unknown): number {
+  const color = LABEL_COLORS.indexOf(string(value, "color"));
+  if (color < 0) throw new Error(`color must be one of: ${LABEL_COLORS.join(", ")}.`);
+  return color;
+}
+
+/** For rule parts that can only be present or absent. */
+function onlyTrue(value: unknown, name: string): true | undefined {
+  if (value === undefined || value === true) return value;
+  throw new Error(`${name} can only be true; leave it out otherwise.`);
+}
+
+function autoReplyUpdate(values: Input, account: AccountConfig): AutoReplyUpdate {
+  const state = string(values.state, "state");
+  if (state !== "disabled" && state !== "enabled" && state !== "scheduled") throw new Error("state must be disabled, enabled, or scheduled.");
+  if (state === "disabled") {
+    if (Object.keys(values).length > 1) throw new Error("No other options are allowed when disabling automatic replies.");
+    return { state };
+  }
+  const internalReply = string(values.internalReply, "internalReply"), externalReply = optional(values.externalReply, "externalReply") || undefined;
+  const externalAudience = optional(values.externalAudience, "externalAudience") ?? (externalReply ? "all" : "none");
+  if (externalAudience !== "none" && externalAudience !== "known" && externalAudience !== "all") throw new Error("externalAudience must be none, known, or all.");
+  if ((externalAudience === "none") !== !externalReply) throw new Error("externalReply is required when externalAudience is known or all, and not allowed when it is none.");
+  if (state === "enabled") {
+    if (values.start !== undefined || values.end !== undefined) throw new Error("start and end are only valid when state is scheduled.");
+    return { state, internalReply, externalReply, externalAudience };
+  }
+  const [start, end] = range(values, account);
+  if (!(end > start)) throw new Error("end must be after start.");
+  if (end.getTime() <= Date.now()) throw new Error("end must be in the future.");
+  return { state, internalReply, externalReply, externalAudience, start, end };
+}
+
 const limit = (values: Input, fallback = 20) => positiveInteger(values.limit ?? fallback, "limit");
 const offset = (values: Input) => nonNegativeInteger(values.offset ?? 0, "offset");
 const maxBytes = (values: Input) => positiveInteger(values.maxBytes ?? 1_000_000, "maxBytes");
@@ -301,11 +334,41 @@ const COMMANDS: Record<string, Command> = {
   "mail-label-create": {
     keys: ["name", "color"],
     run: (v, { mail }) => {
-      const color = LABEL_COLORS.indexOf(string(v.color, "color"));
-      if (color < 0) throw new Error(`color must be one of: ${LABEL_COLORS.join(", ")}.`);
-      return mail.createLabel(string(v.name, "name"), color);
+      return mail.createLabel(string(v.name, "name"), labelColor(v.color));
     },
   },
+  "mail-label-usage": { keys: ["name"], run: (v, { mail }) => mail.labelUsage(string(v.name, "name")) },
+  "mail-label-update": {
+    keys: ["name", "newName", "color"],
+    run: (v, { mail }) => {
+      if (v.newName === undefined && v.color === undefined) throw new Error("Supply newName, color, or both.");
+      return mail.updateLabel(string(v.name, "name"), { newName: v.newName === undefined ? undefined : string(v.newName, "newName"), color: v.color === undefined ? undefined : labelColor(v.color) });
+    },
+  },
+  "mail-label-delete": { keys: ["name"], run: async (v, { mail }) => { await mail.deleteLabel(string(v.name, "name")); return { ok: true }; } },
+  "mail-folder-create": {
+    keys: ["name", "parent"],
+    run: (v, { mail }) => mail.createFolder(string(string(v.name, "name").trim(), "name"), v.parent === undefined ? undefined : string(v.parent, "parent")),
+  },
+  "mail-rules": { keys: [], run: (_, { mail }) => mail.rules() },
+  "mail-rule-create": {
+    keys: ["name", "from", "sentTo", "senderContains", "subjectContains", "subjectOrBodyContains", "hasAttachments", "labels", "moveTo", "markRead", "stopProcessing", "discardOutlookRules"],
+    run: (v, { mail }) => {
+      const texts = (name: string) => {
+        const values = strings(v[name], name);
+        if (values?.some((value) => !value.trim())) throw new Error(`${name} must not contain empty text.`);
+        return values;
+      };
+      return mail.createRule({
+        name: string(v.name, "name"), from: addresses(v.from, "from"), sentTo: addresses(v.sentTo, "sentTo"),
+        senderContains: texts("senderContains"), subjectContains: texts("subjectContains"), subjectOrBodyContains: texts("subjectOrBodyContains"), hasAttachments: onlyTrue(v.hasAttachments, "hasAttachments"),
+        labels: texts("labels"), moveTo: v.moveTo === undefined ? undefined : string(v.moveTo, "moveTo"), markRead: onlyTrue(v.markRead, "markRead"), stopProcessing: bool(v.stopProcessing, "stopProcessing"),
+      }, bool(v.discardOutlookRules, "discardOutlookRules") ?? false);
+    },
+  },
+  "mail-rule-delete": { keys: ["id", "discardOutlookRules"], run: async (v, { mail }) => ({ deleted: await mail.deleteRule(string(v.id, "id"), bool(v.discardOutlookRules, "discardOutlookRules") ?? false) }) },
+  "mail-autoreply": { keys: [], run: (_, { mail }) => mail.autoReply() },
+  "mail-autoreply-set": { keys: ["state", "start", "end", "internalReply", "externalReply", "externalAudience"], run: (v, { mail, account }) => mail.setAutoReply(autoReplyUpdate(v, account)) },
   "mail-list": { keys: ["folder", "limit", "offset"], run: (v, { mail }) => mail.listMessages(folder(v), limit(v), offset(v)) },
   "mail-search": { keys: ["folder", "offset", ...QUERY_KEYS], run: (v, { mail }) => mail.search(folder(v), mailQuery(v), limit(v), offset(v)) },
   "mail-search-threads": { keys: QUERY_KEYS, run: (v, { mail }) => mail.searchThreads(mailQuery(v), limit(v)) },
@@ -344,6 +407,17 @@ const COMMANDS: Record<string, Command> = {
   },
   "mail-move": { keys: ["ids", "destination"], run: async (v, { mail }) => ({ ok: true, ...await mail.move(ids(v.ids), string(v.destination, "destination")) }) },
   "mail-draft": { keys: SEND_KEYS, run: (v, { mail }) => mail.createDraft(sendOptions(v, false)) },
+  "mail-draft-update": {
+    keys: ["id", "changeKey", "to", "cc", "bcc", "subject", "body", "attachments", "removeAttachments"],
+    run: (v, { mail }) => {
+      if (v.removeAttachments !== undefined && !Array.isArray(v.removeAttachments)) throw new Error("removeAttachments must be an array of attachment indexes.");
+      return mail.updateDraft({
+        id: string(v.id, "id"), changeKey: string(v.changeKey, "changeKey"), to: addresses(v.to, "to"), cc: addresses(v.cc, "cc"), bcc: addresses(v.bcc, "bcc"),
+        subject: optional(v.subject, "subject"), text: optional(v.body, "body"), attachments: attachments(v.attachments),
+        removeAttachments: (v.removeAttachments as unknown[] | undefined)?.map((index) => nonNegativeInteger(index, "removeAttachments")),
+      });
+    },
+  },
   "mail-send": { keys: SEND_KEYS, run: (v, { mail }) => mail.send(sendOptions(v, true)) },
   "mail-send-draft": { keys: ["id", "changeKey"], run: (v, { mail }) => mail.sendDraft(string(v.id, "id"), string(v.changeKey, "changeKey")) },
   "contacts-search": { keys: ["query"], run: (v, { mail }) => mail.searchContacts(string(v.query, "query")) },

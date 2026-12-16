@@ -81,6 +81,15 @@ test("labels are refused when the server does not store custom keywords", async 
   assert.deepEqual(calls, [["todo"]]);
 });
 
+test("folders are created with the server's delimiter, and existing ones are reported", async () => {
+  const created: Any[] = [];
+  const mail = mailWith({ list: async () => [{ delimiter: "." }], mailboxCreate: async (path: Any) => { created.push(path); return { path: path.join("."), created: path.length > 1 }; } });
+  assert.deepEqual(await mail.createFolder("New", "inbox"), { path: "INBOX.New" });
+  await assert.rejects(mail.createFolder("Sent"), /already exists/);
+  await assert.rejects(mail.createFolder("a.b"), /cannot contain "\."/);
+  assert.deepEqual(created, [["INBOX", "New"], ["Sent"]]);
+});
+
 test("suggested recipients leave out the user and duplicates", () => {
   const message: Any = { from: "Bob <bob@example.test>", to: ["ada@example.test", "Cy <cy@example.test>"], cc: ["BOB@example.test", "di@example.test"] };
   assert.deepEqual(suggestedRecipients(message, "Ada@example.test"), { reply: ["Bob <bob@example.test>"], replyAll: { to: ["Bob <bob@example.test>", "Cy <cy@example.test>"], cc: ["di@example.test"] } });

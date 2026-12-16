@@ -243,6 +243,26 @@ export class MailClient implements MailBackend {
   async labels(): Promise<Label[]> { throw new UnsupportedError("Listing defined labels"); }
 
   async createLabel(): Promise<Label> { throw new UnsupportedError("Creating labels with a colour"); }
+  async labelUsage(): Promise<never> { throw new UnsupportedError("Counting labelled messages"); }
+  async updateLabel(): Promise<never> { throw new UnsupportedError("Changing defined labels"); }
+  async deleteLabel(): Promise<never> { throw new UnsupportedError("Deleting defined labels"); }
+  async rules(): Promise<never> { throw new UnsupportedError("Managing inbox rules"); }
+  async createRule(): Promise<never> { throw new UnsupportedError("Managing inbox rules"); }
+  async deleteRule(): Promise<never> { throw new UnsupportedError("Managing inbox rules"); }
+  async autoReply(): Promise<never> { throw new UnsupportedError("Managing automatic replies"); }
+  async setAutoReply(): Promise<never> { throw new UnsupportedError("Managing automatic replies"); }
+
+  async createFolder(name: string, parent?: string): Promise<{ path: string }> {
+    const parentPath = parent === undefined ? undefined : await this.resolveFolder(parent);
+    return this.withImap(async (client) => {
+      const delimiter = (await client.list())[0]?.delimiter;
+      if (delimiter && name.includes(delimiter)) throw new Error(`A folder name cannot contain "${delimiter}" on this server; use parent for nested folders.`);
+      // The client joins the parts with the server's own delimiter.
+      const result = await client.mailboxCreate(parentPath === undefined ? [name] : [parentPath, name]);
+      if (!result?.created) throw new Error(`The folder already exists: ${result?.path ?? name}`);
+      return { path: result.path };
+    });
+  }
 
   async mark(ids: string[], action: MarkAction, label?: string): Promise<void> {
     const keyword = action === "label" || action === "unlabel";
@@ -361,6 +381,8 @@ export class MailClient implements MailBackend {
     if (!saved) throw new Error("The mail server did not confirm saving the draft.");
     return { id: saved.uid ? encodeMessageId(path, saved.uid) : undefined, folder: path, to: opts.to, cc: opts.cc, bcc: opts.bcc, subject };
   }
+
+  async updateDraft(): Promise<never> { throw new UnsupportedError("Changing a saved draft"); }
 
   async sendDraft(): Promise<SendResult> { throw new UnsupportedError("Sending a saved draft"); }
 

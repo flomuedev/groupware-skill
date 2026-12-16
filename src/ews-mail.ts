@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
-import { EwsClient, esc, fields, isoDate, isTrue, itemId, list, parseXml, responseMessages, text, type Xml } from "./ews.ts";
-import { parseAddress, truncateUtf8, type AttachmentContent, type AttachmentInfo, type Contact, type DraftResult, type FolderInfo, type Label, type MailBackend, type MailQuery, type MarkAction, type MessageDetail, type MessageSummary, type SendOptions, type SendResult, type ThreadSummary } from "./types.ts";
+import { addCategory, changeCategory, parseCategories, removeCategory } from "./ews-categories.ts";
+import { getAutoReply, listRules, ruleXml, setAutoReply, updateRules } from "./ews-rules.ts";
+import { EwsClient, esc, fields, isoDate, isTrue, itemId, list, responseMessages, text, type Xml } from "./ews.ts";
+import { parseAddress, truncateUtf8, type AttachmentContent, type AttachmentInfo, type AutoReply, type AutoReplyUpdate, type Contact, type DraftResult, type DraftUpdate, type FolderInfo, type Label, type LabelUsage, type MailBackend, type MailQuery, type MailRule, type MarkAction, type MessageDetail, type MessageSummary, type NewMailRule, type SendOptions, type SendResult, type ThreadSummary } from "./types.ts";
 
 const DISTINGUISHED: Record<string, string> = { inbox: "inbox", sent: "sentitems", drafts: "drafts", trash: "deleteditems", junk: "junkemail" };
 
@@ -58,25 +59,12 @@ export function queryString(query: MailQuery): string {
   ].filter(Boolean).join(" AND ");
 }
 
+/** Set one message property, or clear it when there is no content. */
+function setField(uri: string, content: string): string {
+  return content ? `<t:SetItemField><t:FieldURI FieldURI="${uri}"/><t:Message>${content}</t:Message></t:SetItemField>` : `<t:DeleteItemField><t:FieldURI FieldURI="${uri}"/></t:DeleteItemField>`;
+}
+
 interface FolderEntry extends FolderInfo { id: string }
-
-function parseCategories(xml: string): Label[] {
-  return list(parseXml(xml.replace(/^\uFEFF/, "")).categories?.category).map((category) => ({ name: text(category["@name"]) ?? "", color: Number(category["@color"]) }));
-}
-
-/** Insert one category as text, so everything Outlook stored for the others stays unchanged. */
-export function addCategory(xml: string, name: string, color: number): string {
-  // Outlook uses commas and semicolons to separate category names.
-  if (!name.trim() || name !== name.trim() || name.length > 255 || /[,;\u0000-\u001f]/.test(name)) throw new Error("A label name must have 1 to 255 characters, without commas, semicolons, line breaks, or surrounding spaces.");
-  const end = xml.lastIndexOf("</categories>");
-  if (end < 0) throw new Error("This mailbox has no category list yet. Create one category in Outlook first.");
-  const existing = parseCategories(xml).find((label) => label.name.toLowerCase() === name.toLowerCase());
-  if (existing) throw new Error(`The label "${existing.name}" already exists.`);
-  const now = new Date().toISOString();
-  const used = ["Notes", "Journal", "Contacts", "Tasks", "Calendar", "Mail", ""].map((kind) => `lastTimeUsed${kind}="${now}"`).join(" ");
-  const category = `<category name="${esc(name)}" color="${color}" keyboardShortcut="0" ${used} guid="{${randomUUID()}}" />`;
-  return (xml.slice(0, end) + category + xml.slice(end)).replace(/(<categories\b[^>]*\blastSavedTime=")[^"]*/, `$1${now}`);
-}
 
 export class EwsMailClient implements MailBackend {
   private ews: EwsClient;
@@ -232,9 +220,93 @@ export class EwsMailClient implements MailBackend {
   async labels(): Promise<Label[]> { return parseCategories(await this.categoryList()); }
 
   async createLabel(name: string, color: number): Promise<Label> {
-    const updated = addCategory(await this.categoryList(), name, color);
-    responseMessages(await this.ews.call("UpdateUserConfiguration", `<m:UpdateUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="CategoryList"><t:DistinguishedFolderId Id="calendar"/></t:UserConfigurationName><t:XmlData>${Buffer.from(updated, "utf8").toString("base64")}</t:XmlData></m:UserConfiguration></m:UpdateUserConfiguration>`, { mutates: true }));
+    await this.saveCategoryList(addCategory(await this.categoryList(), name, color));
     return { name, color };
+  }
+
+  async labelUsage(name: string): Promise<LabelUsage[]> {
+    return (await this.labelled(name)).map(({ folder, ids }) => ({ folder, messages: ids.length }));
+  }
+
+  async updateLabel(name: string, change: { newName?: string; color?: number }): Promise<Label & { messagesChanged?: number }> {
+    const { newName } = change;
+    const current = changeCategory(await this.categoryList(), name, change).name; // checks the change before anything is modified
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    let messagesChanged: number | undefined;
+    if (newName !== undefined) {
+      messagesChanged = 0;
+      const ids = (await this.labelled(current)).flatMap((entry) => entry.ids);
+      const rename = (labels: string[]) => labels.map((label) => same(label, current) ? newName : label).filter((label, i, all) => all.findIndex((other) => same(other, label)) === i);
+      try {
+        for (let i = 0; i < ids.length; i += 100) messagesChanged += await this.relabel(ids.slice(i, i + 100), rename);
+      } catch (error) {
+        // The list is renamed last, so repeating the command finishes the job.
+        throw new Error(`Renaming stopped after at least ${messagesChanged} of ${ids.length} messages; run the same command again to continue. ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // Read the list again: relabelling can take a while, and Outlook may have changed it meanwhile.
+    const { xml } = changeCategory(await this.categoryList(), current, change);
+    await this.saveCategoryList(xml);
+    return { ...parseCategories(xml).find((label) => same(label.name, newName ?? current))!, messagesChanged };
+  }
+
+  async deleteLabel(name: string): Promise<void> {
+    await this.saveCategoryList(removeCategory(await this.categoryList(), name));
+  }
+
+  /** Every message with exactly this label (ignoring case), per mail folder. */
+  private async labelled(name: string): Promise<Array<{ folder: string; ids: string[] }>> {
+    const found: Array<{ folder: string; ids: string[] }> = [];
+    for (const folder of await this.folders()) {
+      if (!folder.total) continue;
+      const ids: string[] = [];
+      for (let last = false; !last;) {
+        const [page] = responseMessages(await this.ews.call("FindItem", `<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="500" Offset="${ids.length}" BasePoint="Beginning"/><m:Restriction><t:IsEqualTo><t:FieldURI FieldURI="item:Categories"/><t:FieldURIOrConstant><t:Constant Value="${esc(name)}"/></t:FieldURIOrConstant></t:IsEqualTo></m:Restriction><m:ParentFolderIds><t:FolderId Id="${esc(folder.id)}"/></m:ParentFolderIds></m:FindItem>`));
+        const batch = items(page.RootFolder?.Items).map((item) => item.ItemId["@Id"] as string);
+        ids.push(...batch);
+        last = page.RootFolder?.["@IncludesLastItemInRange"] !== "false" || batch.length === 0;
+      }
+      if (ids.length) found.push({ folder: folder.path, ids });
+    }
+    return found;
+  }
+
+  async createFolder(name: string, parent?: string): Promise<{ path: string }> {
+    if (name.includes("/")) throw new Error('A folder name cannot contain "/"; use parent for nested folders.');
+    const target = parent === undefined ? '<t:DistinguishedFolderId Id="msgfolderroot"/>' : await this.folderXml(parent);
+    const [message] = responseMessages(await this.ews.call("CreateFolder", `<m:CreateFolder><m:ParentFolderId>${target}</m:ParentFolderId><m:Folders><t:Folder><t:FolderClass>IPF.Note</t:FolderClass><t:DisplayName>${esc(name)}</t:DisplayName></t:Folder></m:Folders></m:CreateFolder>`, { mutates: true }));
+    this.folderCache = undefined;
+    const id = items(message.Folders)[0]?.FolderId?.["@Id"];
+    return { path: (await this.folders()).find((folder) => folder.id === id)?.path ?? name };
+  }
+
+  async rules(): Promise<{ rules: MailRule[]; outlookOnlyRules: boolean }> {
+    const folders = await this.folders();
+    return listRules(this.ews, (id) => folders.find((folder) => folder.id === id)?.path);
+  }
+
+  async createRule(rule: NewMailRule, discardOutlookRules: boolean): Promise<MailRule | undefined> {
+    const before = await this.rules();
+    if (before.rules.some((existing) => existing.name === rule.name)) throw new Error(`A rule named "${rule.name}" already exists.`);
+    const priority = Math.max(0, ...before.rules.map((existing) => existing.priority)) + 1;
+    const xml = ruleXml(rule, priority, rule.moveTo === undefined ? undefined : await this.folderXml(rule.moveTo));
+    await updateRules(this.ews, `<t:CreateRuleOperation>${xml}</t:CreateRuleOperation>`, before.outlookOnlyRules, discardOutlookRules);
+    return (await this.rules()).rules.find((created) => created.name === rule.name);
+  }
+
+  async deleteRule(id: string, discardOutlookRules: boolean): Promise<MailRule> {
+    const { rules, outlookOnlyRules } = await this.rules();
+    const rule = rules.find((existing) => existing.id === id);
+    if (!rule) throw new Error("Rule not found. Run groupware mail-rules for current rules.");
+    await updateRules(this.ews, `<t:DeleteRuleOperation><t:RuleId>${esc(id)}</t:RuleId></t:DeleteRuleOperation>`, outlookOnlyRules, discardOutlookRules);
+    return rule;
+  }
+
+  autoReply(): Promise<AutoReply> { return getAutoReply(this.ews); }
+  setAutoReply(update: AutoReplyUpdate): Promise<AutoReply> { return setAutoReply(this.ews, update); }
+
+  private async saveCategoryList(xml: string): Promise<void> {
+    responseMessages(await this.ews.call("UpdateUserConfiguration", `<m:UpdateUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="CategoryList"><t:DistinguishedFolderId Id="calendar"/></t:UserConfigurationName><t:XmlData>${Buffer.from(xml, "utf8").toString("base64")}</t:XmlData></m:UserConfiguration></m:UpdateUserConfiguration>`, { mutates: true }));
   }
 
   /** The mailbox's category list as Outlook stores it, or "" if it is empty. */
@@ -244,30 +316,37 @@ export class EwsMailClient implements MailBackend {
   }
 
   async mark(ids: string[], action: MarkAction, label?: string): Promise<void> {
-    const set = (uri: string, content: string) => `<t:SetItemField><t:FieldURI FieldURI="${uri}"/><t:Message>${content}</t:Message></t:SetItemField>`;
-    let changes: Array<{ id: string; changeKey: string; update: string }>;
-    // Exchange requires the current ChangeKey for every update, including read state and flags.
-    const current = await this.getItems(ids, `<t:BaseShape>IdOnly</t:BaseShape>${fields("item:Categories")}`);
     if (action === "label" || action === "unlabel") {
       if (!label) throw new Error("label is required.");
       const same = (value: string) => value.toLowerCase() === label.toLowerCase();
-      changes = current.flatMap((item) => {
-        const before = list(item.Categories?.String).map((value) => text(value) ?? "");
-        if (before.some(same) === (action === "label")) return [];
-        const after = action === "label" ? [...before, label] : before.filter((value) => !same(value));
-        const update = after.length
-          ? set("item:Categories", `<t:Categories>${after.map((value) => `<t:String>${esc(value)}</t:String>`).join("")}</t:Categories>`)
-          : `<t:DeleteItemField><t:FieldURI FieldURI="item:Categories"/></t:DeleteItemField>`;
-        return [{ id: item.ItemId["@Id"], changeKey: item.ItemId["@ChangeKey"], update }];
-      });
-    } else {
-      const update = action === "read" || action === "unread"
-        ? set("message:IsRead", `<t:IsRead>${action === "read"}</t:IsRead>`)
-        : set("item:Flag", `<t:Flag><t:FlagStatus>${action === "flag" ? "Flagged" : "NotFlagged"}</t:FlagStatus></t:Flag>`);
-      changes = current.map((item) => ({ id: item.ItemId["@Id"], changeKey: item.ItemId["@ChangeKey"], update }));
+      await this.relabel(ids, (labels) => action === "unlabel" ? labels.filter((value) => !same(value)) : labels.some(same) ? labels : [...labels, label]);
+      return;
     }
+    // Exchange requires the current ChangeKey for every update, including read state and flags.
+    const current = await this.getItems(ids, "<t:BaseShape>IdOnly</t:BaseShape>");
+    const update = action === "read" || action === "unread"
+      ? setField("message:IsRead", `<t:IsRead>${action === "read"}</t:IsRead>`)
+      : setField("item:Flag", `<t:Flag><t:FlagStatus>${action === "flag" ? "Flagged" : "NotFlagged"}</t:FlagStatus></t:Flag>`);
+    await this.updateMessages(current.map((item) => ({ id: item.ItemId["@Id"], changeKey: item.ItemId["@ChangeKey"], update })));
+  }
+
+  /** Change the labels of messages and return how many changed; the others are not touched. */
+  private async relabel(ids: string[], change: (labels: string[]) => string[]): Promise<number> {
+    const current = await this.getItems(ids, `<t:BaseShape>IdOnly</t:BaseShape>${fields("item:Categories")}`);
+    const changes = current.flatMap((item) => {
+      const before = list(item.Categories?.String).map((value) => text(value) ?? "");
+      const after = change(before);
+      if (after.length === before.length && after.every((label, i) => label === before[i])) return [];
+      const update = setField("item:Categories", after.length ? `<t:Categories>${after.map((value) => `<t:String>${esc(value)}</t:String>`).join("")}</t:Categories>` : "");
+      return [{ id: item.ItemId["@Id"], changeKey: item.ItemId["@ChangeKey"], update }];
+    });
+    await this.updateMessages(changes);
+    return changes.length;
+  }
+
+  private async updateMessages(changes: Array<{ id: string; changeKey: string; update: string }>, conflicts = "AutoResolve"): Promise<void> {
     if (!changes.length) return;
-    responseMessages(await this.ews.call("UpdateItem", `<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AutoResolve" SuppressReadReceipts="true"><m:ItemChanges>${changes.map((change) => `<t:ItemChange>${itemId(change.id, change.changeKey)}<t:Updates>${change.update}</t:Updates></t:ItemChange>`).join("")}</m:ItemChanges></m:UpdateItem>`, { mutates: true }));
+    responseMessages(await this.ews.call("UpdateItem", `<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="${conflicts}" SuppressReadReceipts="true"><m:ItemChanges>${changes.map((change) => `<t:ItemChange>${itemId(change.id, change.changeKey)}<t:Updates>${change.update}</t:Updates></t:ItemChange>`).join("")}</m:ItemChanges></m:UpdateItem>`, { mutates: true }));
   }
 
   async move(ids: string[], destination: string): Promise<{ ids?: string[] }> {
@@ -276,11 +355,21 @@ export class EwsMailClient implements MailBackend {
     return { ids: moved.length === ids.length ? moved : undefined };
   }
 
+  private async readFiles(attachments: SendOptions["attachments"]): Promise<Array<{ name: string; content: string }>> {
+    return Promise.all((attachments ?? []).map(async (file) => ({ name: file.filename, content: (await readFile(file.path)).toString("base64") })));
+  }
+
+  /** Attach files to a draft and return its new ChangeKey. */
+  private async attach(id: string, changeKey: string, files: Array<{ name: string; content: string }>): Promise<string> {
+    const added = responseMessages(await this.ews.call("CreateAttachment", `<m:CreateAttachment><m:ParentItemId Id="${esc(id)}" ChangeKey="${esc(changeKey)}"/><m:Attachments>${files.map((file) => `<t:FileAttachment><t:Name>${esc(file.name)}</t:Name><t:Content>${file.content}</t:Content></t:FileAttachment>`).join("")}</m:Attachments></m:CreateAttachment>`, { mutates: true }));
+    return items(added.at(-1)?.Attachments)[0]?.AttachmentId?.["@RootItemChangeKey"] ?? changeKey;
+  }
+
   private async saveDraft(options: SendOptions): Promise<{ id: string; changeKey: string }> {
     const addresses = recipients("ToRecipients", options.to) + recipients("CcRecipients", options.cc) + recipients("BccRecipients", options.bcc);
     const subject = options.subject ? `<t:Subject>${esc(options.subject)}</t:Subject>` : "";
     // Read files before creating anything, so an unreadable attachment leaves no draft behind.
-    const files = await Promise.all((options.attachments ?? []).map(async (file) => ({ name: file.filename, content: (await readFile(file.path)).toString("base64") })));
+    const files = await this.readFiles(options.attachments);
     let content: string;
     if (options.reference) {
       const [original] = await this.getItems([options.reference.id], "<t:BaseShape>IdOnly</t:BaseShape>");
@@ -297,8 +386,7 @@ export class EwsMailClient implements MailBackend {
     let changeKey: string = draft["@ChangeKey"];
     if (files.length) {
       try {
-        const added = responseMessages(await this.ews.call("CreateAttachment", `<m:CreateAttachment><m:ParentItemId Id="${esc(draft["@Id"])}" ChangeKey="${esc(changeKey)}"/><m:Attachments>${files.map((file) => `<t:FileAttachment><t:Name>${esc(file.name)}</t:Name><t:Content>${file.content}</t:Content></t:FileAttachment>`).join("")}</m:Attachments></m:CreateAttachment>`, { mutates: true }));
-        changeKey = items(added.at(-1)?.Attachments)[0]?.AttachmentId?.["@RootItemChangeKey"] ?? changeKey;
+        changeKey = await this.attach(draft["@Id"], changeKey, files);
       } catch (error) {
         throw new Error(`Nothing was sent. An incomplete draft remains in Drafts because attaching files failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -307,7 +395,42 @@ export class EwsMailClient implements MailBackend {
   }
 
   async createDraft(options: SendOptions): Promise<DraftResult> {
-    const { id } = await this.saveDraft(options);
+    return this.draftResult((await this.saveDraft(options)).id);
+  }
+
+  async updateDraft(update: DraftUpdate): Promise<DraftResult> {
+    const { id, changeKey } = update;
+    const files = await this.readFiles(update.attachments);
+    const [current] = await this.getItems([id], `<t:BaseShape>IdOnly</t:BaseShape>${fields("item:IsDraft")}`);
+    if (!isTrue(current.IsDraft)) throw new Error("This message is not a draft.");
+    if (current.ItemId["@ChangeKey"] !== changeKey) throw new Error("The draft changed since it was read. Read it again and confirm the change with the user.");
+    const existing = update.removeAttachments?.length ? await this.attachments(id) : [];
+    const removed = [...new Set(update.removeAttachments)].map((index) => {
+      if (!existing[index]) throw new Error(`Attachment ${index} not found on this draft.`);
+      return existing[index].attachmentId;
+    });
+    const updates = [
+      update.subject !== undefined && setField("item:Subject", update.subject && `<t:Subject>${esc(update.subject)}</t:Subject>`),
+      update.text !== undefined && setField("item:Body", `<t:Body BodyType="Text">${esc(update.text)}</t:Body>`),
+      update.to && setField("message:ToRecipients", recipients("ToRecipients", update.to)),
+      update.cc && setField("message:CcRecipients", recipients("CcRecipients", update.cc)),
+      update.bcc && setField("message:BccRecipients", recipients("BccRecipients", update.bcc)),
+    ].filter(Boolean).join("");
+    if (!updates && !removed.length && !files.length) throw new Error("Nothing to change.");
+    if (updates) await this.updateMessages([{ id, changeKey, update: updates }], "NeverOverwrite");
+    try {
+      if (removed.length) responseMessages(await this.ews.call("DeleteAttachment", `<m:DeleteAttachment><m:AttachmentIds>${removed.map((attachment) => `<t:AttachmentId Id="${esc(attachment)}"/>`).join("")}</m:AttachmentIds></m:DeleteAttachment>`, { mutates: true }));
+      if (files.length) {
+        const [latest] = await this.getItems([id], "<t:BaseShape>IdOnly</t:BaseShape>");
+        await this.attach(id, latest.ItemId["@ChangeKey"], files);
+      }
+    } catch (error) {
+      throw new Error(`The draft may be only partly changed; read it again before continuing. ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return this.draftResult(id);
+  }
+
+  private async draftResult(id: string): Promise<DraftResult> {
     const saved = await this.readMessage(id, false, 0);
     return { id: saved.id, changeKey: saved.changeKey, folder: "drafts", to: saved.to, cc: saved.cc, bcc: saved.bcc, subject: saved.subject };
   }

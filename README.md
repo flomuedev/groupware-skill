@@ -42,7 +42,9 @@ required fields for each backend are listed in the
 |---|---|---|
 | Read, search, send, reply, forward, save drafts, attachments | yes | yes |
 | Labels | Outlook categories | keywords, if the server allows them |
-| Create labels with a colour | yes | no |
+| Create, rename, recolour and delete labels | yes | no |
+| Create mail folders | yes | yes |
+| Inbox rules, automatic replies, change saved drafts | yes | no |
 | Events, invitations, responses | yes | yes, if CalDAV has a scheduling outbox |
 | Create recurring events, change one occurrence, notify attendees | yes | no |
 | Send saved drafts, directory search, colleagues' availability, reminders | yes | no |
@@ -68,7 +70,8 @@ groupware calendar-respond '{"id":"...","response":"accepted"}'
 ```
 
 Message, event and calendar ids are opaque, and unknown options are rejected.
-Sending mail, saving drafts, changing mail state/location,
+Sending mail, saving or changing drafts, changing mail state/location, labels,
+mail folders, inbox rules and automatic replies,
 creating/updating/deleting events, invitations, and invitation responses are side
 effects: an agent must show the exact action and obtain the user's explicit
 approval first. Some CalDAV providers do not expose a scheduling outbox; use

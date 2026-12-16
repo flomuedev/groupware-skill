@@ -62,6 +62,48 @@ export interface AttachmentContent extends AttachmentInfo { contentBase64?: stri
 export interface Label { name: string; color?: number }
 /** Outlook category colours; the position is the number Exchange stores. */
 export const LABEL_COLORS = ["red", "orange", "peach", "yellow", "green", "teal", "olive", "blue", "purple", "maroon", "steel", "darksteel", "gray", "darkgray", "black", "darkred", "darkorange", "darkpeach", "darkyellow", "darkgreen", "darkteal", "darkolive", "darkblue", "darkpurple", "darkmaroon"];
+export interface LabelUsage { folder: string; messages: number }
+
+export interface MailRule {
+  id: string;
+  name?: string;
+  priority: number;
+  enabled: boolean;
+  hasError?: boolean;
+  /** Conditions, exceptions and actions under their Exchange names. */
+  conditions: Record<string, unknown>;
+  exceptions?: Record<string, unknown>;
+  actions: Record<string, unknown>;
+}
+
+/** All given conditions must match; within one list, any entry is enough. */
+export interface NewMailRule {
+  name: string;
+  from?: string[]; sentTo?: string[]; senderContains?: string[]; subjectContains?: string[]; subjectOrBodyContains?: string[]; hasAttachments?: boolean;
+  labels?: string[]; moveTo?: string; markRead?: boolean;
+  stopProcessing?: boolean;
+}
+
+export interface AutoReply {
+  state: "disabled" | "enabled" | "scheduled";
+  start?: string;
+  end?: string;
+  /** Who outside the organisation gets the external reply. */
+  externalAudience: "none" | "known" | "all";
+  internalReply?: string;
+  externalReply?: string;
+}
+export interface AutoReplyUpdate extends Partial<Omit<AutoReply, "state" | "start" | "end">> { state: AutoReply["state"]; start?: Date; end?: Date }
+
+/** Omitted fields stay unchanged. */
+export interface DraftUpdate {
+  id: string;
+  changeKey: string;
+  to?: string[]; cc?: string[]; bcc?: string[]; subject?: string; text?: string;
+  attachments?: { filename: string; path: string }[];
+  removeAttachments?: number[];
+}
+
 export interface Contact { name?: string; email?: string; department?: string; title?: string; phone?: string }
 export type MarkAction = "read" | "unread" | "flag" | "unflag" | "label" | "unlabel";
 
@@ -77,10 +119,21 @@ export interface MailBackend {
   labels(): Promise<Label[]>;
   /** Define a label with a colour, given as an index into LABEL_COLORS. */
   createLabel(name: string, color: number): Promise<Label>;
+  labelUsage(name: string): Promise<LabelUsage[]>;
+  /** Renaming also changes the label on every message that carries it. */
+  updateLabel(name: string, change: { newName?: string; color?: number }): Promise<Label & { messagesChanged?: number }>;
+  deleteLabel(name: string): Promise<void>;
+  createFolder(name: string, parent?: string): Promise<{ path: string }>;
+  rules(): Promise<{ rules: MailRule[]; outlookOnlyRules: boolean }>;
+  createRule(rule: NewMailRule, discardOutlookRules: boolean): Promise<MailRule | undefined>;
+  deleteRule(id: string, discardOutlookRules: boolean): Promise<MailRule>;
+  autoReply(): Promise<AutoReply>;
+  setAutoReply(update: AutoReplyUpdate): Promise<AutoReply>;
   mark(ids: string[], action: MarkAction, label?: string): Promise<void>;
   /** Moving changes message ids; new ones are returned when the server reports them. */
   move(ids: string[], destination: string): Promise<{ ids?: string[] }>;
   createDraft(options: SendOptions): Promise<DraftResult>;
+  updateDraft(update: DraftUpdate): Promise<DraftResult>;
   send(options: SendOptions): Promise<SendResult>;
   sendDraft(id: string, changeKey: string): Promise<SendResult>;
   searchContacts(query: string): Promise<Contact[]>;
