@@ -42,6 +42,7 @@ required fields for each backend are listed in the
 |---|---|---|
 | Read, search, send, reply, forward, save drafts, attachments | yes | yes |
 | Labels | Outlook categories | keywords, if the server allows them |
+| Create labels with a colour | yes | no |
 | Events, invitations, responses | yes | yes, if CalDAV has a scheduling outbox |
 | Create recurring events, change one occurrence, notify attendees | yes | no |
 | Send saved drafts, directory search, colleagues' availability, reminders | yes | no |

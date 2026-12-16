@@ -113,6 +113,14 @@ groupware mail-mark '{"ids":["..."],"action":"label","label":"Project A"}'
 groupware mail-move '{"ids":["..."],"destination":"archive"}'
 ```
 
+To define a new label with a colour (**EWS**), show its name and colour for approval. Existing labels are kept, and messages already carrying that name take on the colour:
+
+```bash
+groupware mail-label-create '{"name":"todo","color":"red"}'
+```
+
+Colours are `red`, `orange`, `peach`, `yellow`, `green`, `teal`, `olive`, `blue`, `purple`, `maroon`, `steel`, `gray` and `black`; all except `black` also have a `dark` variant such as `darkred`. Labels cannot be renamed, recoloured or deleted here; the user can do that in Outlook.
+
 Actions are `read`, `unread`, `flag`, `unflag`, `label` and `unlabel`. On EWS, labels are Outlook categories; prefer names from `mail-labels`, since other names have no colour. On IMAP, labels are single-word keywords and only work if the server allows them.
 
 ### Create, update, or delete calendar events

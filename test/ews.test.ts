@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { TU_DARMSTADT_DEFAULTS, type AccountConfig } from "../src/config.ts";
 import { EwsCalendarClient, recurrenceXml } from "../src/ews-calendar.ts";
-import { EwsMailClient, queryString } from "../src/ews-mail.ts";
+import { EwsMailClient, addCategory, queryString } from "../src/ews-mail.ts";
 import { EwsClient, decodeEntities, esc, parseXml } from "../src/ews.ts";
 
 const account: AccountConfig = { ...TU_DARMSTADT_DEFAULTS, loginId: "ada", primaryEmail: "ada@example.test" };
@@ -61,6 +61,25 @@ test("labelling keeps existing labels, uses the read version, and skips unchange
   assert.match(update, /Id="1" ChangeKey="k1".*<t:String>Old<\/t:String><t:String>New &amp; hot<\/t:String>/);
   assert.doesNotMatch(update, /Id="2"/);
   assert.match(update, /SuppressReadReceipts="true"/);
+});
+
+test("creating a label keeps the stored category list intact", async () => {
+  const old = `<category renameOnFirstUse="1" name="Gr\u00fcn &amp; Co" color="4" guid="{a}" />`;
+  const stored = `\uFEFF<?xml version="1.0"?><categories lastSavedTime="2024-01-01T00:00:00Z" xmlns="CategoryList.xsd">${old}</categories>`;
+  const ews = new FakeEws((operation) => operation === "GetUserConfiguration"
+    ? ok(operation, `<m:UserConfiguration><t:XmlData>${Buffer.from(stored).toString("base64")}</t:XmlData></m:UserConfiguration>`) : ok(operation));
+  const mail = new EwsMailClient(ews);
+  assert.deepEqual(await mail.createLabel("R&D $1", 0), { name: "R&D $1", color: 0 });
+  assert.equal(ews.requests.at(-1)?.mutates, true);
+  const saved = Buffer.from(/<t:XmlData>(.*)<\/t:XmlData>/.exec(ews.last("UpdateUserConfiguration"))![1], "base64").toString("utf8");
+  assert.ok(saved.startsWith(`\uFEFF<?xml version="1.0"?><categories lastSavedTime="2`));
+  assert.ok(saved.includes(`${old}<category name="R&amp;D $1" color="0"`));
+  assert.ok(saved.endsWith("</categories>"));
+
+  await assert.rejects(mail.createLabel("gr\u00fcn & co", 1), /already exists/);
+  await assert.rejects(mail.createLabel("a, b", 1), /without commas/);
+  assert.equal(ews.requests.filter((request) => request.mutates).length, 1);
+  assert.throws(() => addCategory("", "todo", 0), /no category list yet/);
 });
 
 test("a partly failed change is reported", async () => {
